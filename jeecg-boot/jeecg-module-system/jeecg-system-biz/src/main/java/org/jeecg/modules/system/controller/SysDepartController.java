@@ -17,6 +17,7 @@ import org.jeecg.common.system.util.JwtUtil;
 import org.jeecg.common.system.vo.LoginUser;
 import org.jeecg.common.util.ImportExcelUtil;
 import org.jeecg.common.util.RedisUtil;
+import org.jeecg.common.util.TokenUtils;
 import org.jeecg.common.util.oConvertUtils;
 import org.jeecg.config.mybatis.MybatisPlusSaasConfig;
 import org.jeecg.modules.system.entity.SysDepart;
@@ -27,6 +28,7 @@ import org.jeecg.modules.system.model.SysDepartTreeModel;
 import org.jeecg.modules.system.service.ISysDepartService;
 import org.jeecg.modules.system.service.ISysUserDepartService;
 import org.jeecg.modules.system.service.ISysUserService;
+import org.jeecg.modules.system.service.ISysUserTenantService;
 import org.jeecg.modules.system.vo.SysChangeDepartVo;
 import org.jeecg.modules.system.vo.SysDepartExportVo;
 import org.jeecg.modules.system.vo.SysPositionSelectTreeVo;
@@ -72,6 +74,8 @@ public class SysDepartController {
 	private ISysUserDepartService sysUserDepartService;
 	@Autowired
 	private RedisUtil redisUtil;
+	@Autowired
+	private ISysUserTenantService userTenantService;
 	/**
 	 * 查询数据 查出我的部门,并以树结构数据格式响应给前端
 	 *
@@ -377,6 +381,7 @@ public class SysDepartController {
      *
      * @param request
      */
+    @RequiresPermissions("system:depart:exportXls")
     @RequestMapping(value = "/exportXls")
     public ModelAndView exportXls(SysDepart sysDepart,HttpServletRequest request) {
 		//------------------------------------------------------------------------------------------------
@@ -542,7 +547,7 @@ public class SysDepartController {
 	 * @return
 	 */
 	@RequestMapping(value = "/queryTreeByKeyWord", method = RequestMethod.GET)
-	public Result<Map<String,Object>> queryTreeByKeyWord(@RequestParam(name = "keyWord", required = false) String keyWord) {
+	public Result<Map<String,Object>> queryTreeByKeyWord(@RequestParam(name = "keyWord", required = false) String keyWord, HttpServletRequest request) {
 		Result<Map<String,Object>> result = new Result<>();
 		try {
 			Map<String,Object> map=new HashMap(5);
@@ -551,6 +556,17 @@ public class SysDepartController {
 			LambdaQueryWrapper<SysUser> queryUser = new LambdaQueryWrapper<SysUser>();
 			queryUser.eq(SysUser::getDelFlag,CommonConstant.DEL_FLAG_0);
 			queryUser.and(i -> i.like(SysUser::getUsername, keyWord).or().like(SysUser::getRealname, keyWord));
+			//update-begin---author:scott ---date:20261014  for：【安全 GHSA-2h34-xh29-7w95】多租户模式下只查当前租户的用户，防止按关键字跨租户搜索用户信息-----------
+			if (MybatisPlusSaasConfig.OPEN_SYSTEM_TENANT_CONTROL) {
+				Integer tenantId = oConvertUtils.getInt(TokenUtils.getTenantIdByRequest(request), 0);
+				List<String> userIds = userTenantService.getUserIdsByTenantId(tenantId);
+				if (oConvertUtils.listIsNotEmpty(userIds)) {
+					queryUser.in(SysUser::getId, userIds);
+				} else {
+					queryUser.eq(SysUser::getId, "通过租户查询不到任何用户");
+				}
+			}
+			//update-end---author:scott ---date:20261014  for：【安全 GHSA-2h34-xh29-7w95】多租户模式下只查当前租户的用户，防止按关键字跨租户搜索用户信息-----------
 			List<SysUser> sysUsers = this.sysUserService.list(queryUser);
 			map.put("userList",sysUsers);
 			map.put("departList",list);
@@ -763,6 +779,31 @@ public class SysDepartController {
     }
 
     /**
+     * 批量获取部门路径名称（根据多个depId一次性查询）
+     *
+     * @param depIds 逗号分隔的部门/岗位ID
+     * @return Map<depId, 部门路径名称>
+     */
+    @GetMapping("/batchGetDepartPathName")
+    public Result<Map<String, String>> batchGetDepartPathName(@RequestParam(name = "depIds") String depIds) {
+        Map<String, String> resultMap = new LinkedHashMap<>();
+        if (StringUtils.isBlank(depIds)) {
+            return Result.OK(resultMap);
+        }
+        String[] ids = depIds.split(",");
+        for (String depId : ids) {
+            String id = depId.trim();
+            if (StringUtils.isNotBlank(id)) {
+                String pathName = sysDepartService.getDepartPathNameByOrgCode(null, id);
+                if (pathName != null) {
+                    resultMap.put(id, pathName);
+                }
+            }
+        }
+        return Result.OK(resultMap);
+    }
+
+    /**
      * 根据部门id获取部门下的岗位id
      *
      * @param depIds 当前选择的公司、子公司、部门id
@@ -802,4 +843,23 @@ public class SysDepartController {
         IPage<SysUser> pageList = sysDepartService.getDepartmentHead(departId,page);
         return Result.OK(pageList);
     }
+
+    /**
+     * 部门管理页面专用搜索接口，搜索结果支持展开下级并去除父子重复节点。
+     *
+     * @param keyWord 关键字
+     * @param orgCategory 组织机构类型
+     * @return 部门树节点
+     */
+    @GetMapping("/searchByDepartManage")
+    public Result<List<SysDepartTreeModel>> searchByDepartManage(
+            @RequestParam(name = "keyWord") String keyWord,
+            @RequestParam(name = "orgCategory", required = false) String orgCategory) {
+        List<SysDepartTreeModel> treeList = sysDepartService.searchByKeyWordForDepartManage(keyWord, orgCategory);
+        if (treeList == null || treeList.size() == 0) {
+            return Result.error("未查询匹配数据！");
+        }
+        return Result.ok(treeList);
+    }
+    
 }

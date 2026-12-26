@@ -23,11 +23,12 @@
               :table="sub.key"
               :id="sub.id"
               :disabled="onlineFormDisabled"
-              :form-template="formTemplate"
+              :form-template="sub.formTemplate"
               :main-id="getSubTableForeignKeyValue(sub.foreignKey)"
               :properties="sub.properties"
               :required-fields="sub.requiredFields"
               :is-update="isUpdate"
+              :modal-class="modalClass"
               @formChange="(arg) => handleSubFormChange(arg, sub.key)"
             />
           </div>
@@ -54,25 +55,25 @@
               @added="handleAdded(sub, $event)"
               @executeFillRule="handleSubTableDefaultValue(sub, $event)"
             >
-              <template #toolbarSuffix>
-                <!-- 子表内弹出新增按钮 -->
-                <a-button
-                    v-if="!onlineFormDisabled && getSubOpenAddBtnCfg.enabled"
-                    type="primary"
-                    :preIcon="getSubOpenAddBtnCfg.buttonIcon"
-                    @click="openSubFormModalForAdd(sub)"
-                >
-                  <span>{{getSubOpenAddBtnCfg.buttonName}}</span>
-                </a-button>
-                <!-- 子表内弹出编辑按钮 -->
-                <a-button
-                    v-if="!onlineFormDisabled && getSubOpenEditBtnCfg.enabled"
-                    type="primary"
-                    :preIcon="getSubOpenEditBtnCfg.buttonIcon"
-                    @click="openSubFormModalForEdit(sub)"
-                >
-                  <span>{{getSubOpenEditBtnCfg.buttonName}}</span>
-                </a-button>
+              <template #toolbarAfterAdd="{ selectedRowIds }">
+                <a-button-group class="sub-popup-button-group">
+                  <!-- 子表内弹出新增按钮 -->
+                  <a-button
+                      v-if="!onlineFormDisabled && getSubOpenAddBtnCfg.enabled && getBtnAuth('popup_add', sub.key)"
+                      :preIcon="getSubOpenAddBtnCfg.buttonIcon"
+                      @click="openSubFormModalForAdd(sub)"
+                  >
+                    <span>{{getSubOpenAddBtnCfg.buttonName}}</span>
+                  </a-button>
+                  <!-- 子表内弹出编辑按钮 -->
+                  <a-button
+                      v-if="!onlineFormDisabled && getSubOpenEditBtnCfg.enabled && getBtnAuth('update', sub.key) && selectedRowIds.length === 1"
+                      :preIcon="getSubOpenEditBtnCfg.buttonIcon"
+                      @click="openSubFormModalForEdit(sub)"
+                  >
+                    <span>{{getSubOpenEditBtnCfg.buttonName}}</span>
+                  </a-button>
+                </a-button-group>
               </template>
             </JVxeTable>
           </div>
@@ -116,6 +117,7 @@
   import { useModal } from '/@/components/Modal';
   import { useCustomHook, GET_FUN_BODY_REG } from '../../../hooks/auto/useCustomHook';
   import { useAppInject } from '/@/hooks/web/useAppInject';
+  import { usePermissionStore } from '/@/store/modules/permission';
 
   const urlObject = {
     optPre: '/online/cgform/api/form/',
@@ -1180,6 +1182,15 @@
       };
       resetContext(context);
 
+      // update-begin--author:liusq---date:20260831---for：【权限控制】Tab风格一对多子表弹窗按钮按授权显示
+      const getBtnAuth = (code, tableName) => {
+        const prefix = getSubTableAuthPre(tableName);
+        const permissionStore = usePermissionStore();
+        const onlineButtonAuths = permissionStore.getOnlineSubTableAuth(prefix);
+        return !onlineButtonAuths?.includes(code);
+      };
+      // update-end--author:liusq---date:20260831---for：【权限控制】Tab风格一对多子表弹窗按钮按授权显示
+
       return {
         //主表
         tableName,
@@ -1234,6 +1245,7 @@
         getSubRemoveBtnCfg,
         getSubOpenAddBtnCfg,
         getSubOpenEditBtnCfg,
+        getBtnAuth,
       };
     },
   };
@@ -1268,6 +1280,13 @@
     :deep(.vxe-buttons--wrapper) {
       > div {
         display: flex;
+      }
+    }
+    .sub-popup-button-group {
+      margin-right: 8px;
+
+      :deep(.ant-btn) {
+        margin-right: 0;
       }
     }
     // update-begin--author:liaozhiyang---date:20240517---for：【QQYUN-9353】markdown全屏之后，弹窗的关闭和全屏按钮在markdown上面

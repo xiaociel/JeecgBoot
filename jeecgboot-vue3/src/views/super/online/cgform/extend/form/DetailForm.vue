@@ -8,11 +8,13 @@
           <div class="item-content" v-if="item.view === 'markdown'">
              <MarkdownViewer v-model:value="detailFormData[item.field]" placeholder="" />
           </div>
-          <div class="item-content" :class="item.view" v-else-if="item.isHtml" v-html="detailFormData[item.field]"></div>
+          <!-- update-begin--author:scott---date:20261031---for：【GHSA-867f-2922-wj26】详情直接 v-html 字段值导致存储型XSS，富文本先净化 -->
+          <div class="item-content" :class="item.view" v-else-if="item.isHtml" v-html="sanitizeRichText(detailFormData[item.field])"></div>
+          <!-- update-end--author:scott---date:20261031---for：【GHSA-867f-2922-wj26】详情直接 v-html 字段值导致存储型XSS，富文本先净化 -->
           <div class="item-content" v-else-if="item.view == 'textarea'" v-html="textareaLineBreak(detailFormData[item.field])"></div>
           <div class="item-content" style="display: block;padding-top:10px" v-else-if="item.isCard">
             <span v-if="!detailFormData[item.field]"></span>
-            <link-table-card v-else disabled detail :value="detailFormData[item.field]" :valueField="item.dictCode" :textField="item.dictText" :tableName="item.dictTable" :multi="item.multi"></link-table-card>
+            <link-table-card v-else disabled detail :value="detailFormData[item.field]" :valueField="item.dictCode" :textField="item.dictText" :tableName="item.dictTable" :multi="item.multi" :imageField="item.imageField"></link-table-card>
           </div>
           <div class="item-content" v-else-if="item.isImage">
             <div class="ant-upload-list ant-upload-list-picture-card" style="display: flex">
@@ -24,7 +26,6 @@
                         <img :src="url" alt="图片不存在" class="ant-upload-list-item-image" @click="handleViewImage(item.field)" />
                       </div>
                       <span class="ant-upload-list-item-actions">
-                        <download-outlined @click="handleDownloadFile(url)" />
                         <eye-outlined @click="handleViewImage(item.field)" />
                       </span>
                     </div>
@@ -75,6 +76,7 @@
   import LinkTableCard from '../linkTable/LinkTableCard.vue'
   import { MarkdownViewer } from '/@/components/Markdown';
   import { getWeekMonthQuarterYear } from '/@/utils';
+  import { sanitizeRichText, escapeHtml } from '/@/utils/htmlSanitizer';
 
   export default defineComponent({
     name: 'DetailForm',
@@ -108,6 +110,12 @@
       // update-end--author:liaozhiyang---date:20230925---for：【QQYUN-6647】页面配置中高级配置中设置的label长度，在列表与详情界面无效
       // update-begin--author:liusq---date:20240527---for：【TV360X-464】多行文本换行显示
       const textareaLineBreak = (content) => {
+        // update-begin--author:scott---date:20261031---for：【GHSA-867f-2922-wj26】多行文本只换行不转义，v-html 渲染导致存储型XSS，先转义再换行
+        if (content == null || content === '') {
+          return content;
+        }
+        content = escapeHtml(content);
+        // update-end--author:scott---date:20261031---for：【GHSA-867f-2922-wj26】多行文本只换行不转义，v-html 渲染导致存储型XSS，先转义再换行
         if (content && content.includes('\n')) {
           content = content.replace(/\n/g, '<br>');
         }
@@ -148,7 +156,8 @@
         getLabelWidthClass,
         filterLable,
         filter,
-        textareaLineBreak
+        textareaLineBreak,
+        sanitizeRichText,
       };
     },
   });
@@ -265,12 +274,20 @@
   .ant-upload-list-text {
     .ant-upload-span {
       display: flex;
+      // update-begin--author:liaozhiyang---date:20260811---for:【LHZP-4】online详情关联记录加上图片显示及文件下载及图片预览
       .ant-upload-list-item-name {
         margin: 0 6px;
+        min-width: 0;
+        flex: 1;
       }
       .ant-upload-list-item-card-actions {
-        display: none;
+        display: inline-flex;
+        align-items: center;
+        margin-left: auto;
+        padding-right: 8px;
+        cursor: pointer;
       }
+      // update-end--author:liaozhiyang---date:20260811---for:【LHZP-4】online详情关联记录加上图片显示及文件下载及图片预览
       a {
         color: rgba(51, 51, 51, 0.88);
       }
@@ -286,14 +303,22 @@
           max-width: 120px;
           cursor: pointer;
         }
-        .ant-upload-list-item-actions {
-          .anticon:first-child {
-            margin:0 6px;
-          }
-        }
+        // update-begin--author:liaozhiyang---date:20260811---for:【LHZP-4】online详情关联记录加上图片显示及文件下载及图片预览
         .ant-upload-list-item-actions {
           display: none;
+          position: absolute;
+          inset: 0;
+          align-items: center;
+          justify-content: center;
+          color: #fff;
+          font-size: 18px;
+          background: rgba(0, 0, 0, 0.45);
+          cursor: pointer;
         }
+        &:hover .ant-upload-list-item-actions {
+          display: flex;
+        }
+        // update-end--author:liaozhiyang---date:20260811---for:【LHZP-4】online详情关联记录加上图片显示及文件下载及图片预览
       }
     }
     // update-begin--author:liaozhiyang---date:20231228---for：【TV360X-15】详情文件和图片样式美化

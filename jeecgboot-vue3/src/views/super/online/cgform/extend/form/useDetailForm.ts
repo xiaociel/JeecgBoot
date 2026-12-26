@@ -47,12 +47,19 @@ export interface DetailFormSchema {
   isImage?: boolean;
   isFile?: boolean;
   isCard?: boolean;
+  // update-begin--author:liaozhiyang---date:20260811---for:【LHZP-4】online详情关联记录加上图片显示及文件下载及图片预览
+  imageField?: string;
+  // update-end--author:liaozhiyang---date:20260811---for:【LHZP-4】online详情关联记录加上图片显示及文件下载及图片预览
   multi?:boolean;
   order?: any;
   dictTable?: string;
   dictText?: string;
   dictCode?: string;
   dict?: string;
+  // 是否树表父节点字段 1是 0否
+  pidComponent?: number;
+  // 树根节点的父ID值，默认0
+  pidValue?: string;
   fieldExtendJson?: string;
   ifShow?: boolean | ((renderCallbackParams: RenderCallbackParams) => boolean);
   // update-begin--author:liaozhiyang---date:20240425---for：【issues/6139】online详情支持js增强loaded事件及设置值、获取值、隐藏功能
@@ -372,6 +379,12 @@ export function useDetailForm(props: any) {
   //自定义树
   async function getTreeDataText(item, formData) {
     let { dict, field } = item;
+    // update-begin--author:liusq---date:20261102---for：online树表详情顶级节点的父节点显示0
+    // 树表父节点字段：顶级节点的父ID是根节点值(默认0)，没有对应的节点，不显示（与编辑页JTreeSelect一致）
+    if (item.pidComponent == 1 && formData[field] == (item.pidValue || '0')) {
+      return '';
+    }
+    // update-end--author:liusq---date:20261102---for：online树表详情顶级节点的父节点显示0
     let arr = [];
     if (dictOptionsMap[field]) {
       arr = dictOptionsMap[field];
@@ -393,7 +406,15 @@ export function useDetailForm(props: any) {
     let options = ['Y', 'N'];
     if (fieldExtendJson) {
       //update-begin---author:wangshuai---date:2025-11-03---for:【issues/9036】online 表单开发， 设置字段 控件类型为开关时，查看详情页时 开关字段显示原始值---
-      options = JSON.parse(fieldExtendJson)?.switchOptions;
+      const extendConfig = JSON.parse(fieldExtendJson);
+      // update-begin--author:liaozhiyang---date:20260813---for：【LHZP-4】online详情弹窗老数据开关没渲染出来
+      if (Array.isArray(extendConfig)) {
+        // 兼容旧数据：数组本身就是开关选项  现有数据：{switchOptions:[1,2]}   旧数据：[1,2]
+        options = extendConfig;
+      } else if (Array.isArray(extendConfig?.switchOptions)) {
+        options = extendConfig.switchOptions;
+      }
+      // update-end--author:liaozhiyang---date:20260813---for：【LHZP-4】online详情弹窗老数据开关没渲染出来
       //update-end---author:wangshuai---date:2025-11-03---for:【issues/9036】online 表单开发， 设置字段 控件类型为开关时，查看详情页时 开关字段显示原始值---
     }
     let arr: any[] = [

@@ -121,6 +121,8 @@ export function useOnlineTableContext(params: any = {}) {
   const pagination = ref<Page | false>(false);
   // table 数据 切换路由即发生数据改变 正常情况下会走一遍setup 缓存情况下 走事件onActivated----问题是不用重新请求column吗？ 只需要加载数据？ 待测试
   const dataSource = ref<Array<object>>([]);
+  // 当前列表数据是否由查询条件（普通查询或高级查询）查出
+  const hasQueryCondition = ref(false);
   // 表格是否重载
   const tableReloading = ref(true);
   // online表单扩展配置
@@ -366,7 +368,7 @@ export function useOnlineTableContext(params: any = {}) {
       } else if (onlineTableContext['isInnerSubTable'] === true) {
         // update-begin--author:liaozhiyang---date:20230822---for：【QQYUN-6305】内嵌主题一对多
         url = `${onlineTableContext.onlineUrl.getData}${onlineTableContext['innerSubTableId']}`;
-        params = {pageSize: -521, }
+        params = Object.assign(params,{pageSize: -521 });
         // update-begin--author:liaozhiyang---date:20240514---for：【QQYUN-9340】内嵌子表数据都查出来了
         if (onlineTableContext['innerSubTableFk'] && onlineTableContext['mTableSelectedRcordId']) {
           params[onlineTableContext['innerSubTableFk']] = onlineTableContext['mTableSelectedRcordId'];
@@ -432,9 +434,11 @@ export function useOnlineTableContext(params: any = {}) {
     };
     if (onlineTableContext.isTree() === true) {
       // update-begin--author:liaozhiyang---date:20231205---for：【issues/888】online树表子节点搜索不生效且有警告
-      if (!!queryParam || Object.keys(queryParam).length <= 0) {
+      // update-begin--author:liusq---date:20260807---for：【树表查询】命中子级数据时返回子级及完整祖先层级
+      if (!hasTreeQueryCondition()) {
         treeParam['hasQuery'] = 'false';
       }
+      // update-end--author:liusq---date:20260807---for：【树表查询】命中子级数据时返回子级及完整祖先层级
       // update-end--author:liaozhiyang---date:20231205---for：【issues/888】online树表子节点搜索不生效且有警告
     }
     let params = Object.assign({}, treeParam, acceptHrefParams, queryParam, { column: sortField, order: sortType });
@@ -461,15 +465,38 @@ export function useOnlineTableContext(params: any = {}) {
     return filterObj(params);
   }
 
+  /**
+   * liaozhiyang
+   * 20261026
+   * 【QQYUN-11801】生成测试数据按钮区分是否有查询条件（普通查询/高级查询）
+   * 当前是否有查询条件（普通查询 或 高级查询）
+   */
+  function checkHasQueryCondition() {
+    const { queryParam, superQuery } = onlineTableContext;
+    const isEmpty = (value) => value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0);
+    // 普通查询：任一查询字段有值
+    const hasNormalQuery = !!queryParam && Object.values(queryParam).some((value) => !isEmpty(value));
+    // 高级查询：有查询条件项
+    const hasSuperQuery = Array.isArray(superQuery?.params) && superQuery.params.length > 0;
+    return hasNormalQuery || hasSuperQuery;
+  }
+
   // 查询玩数据后 获取页面数据、数据总数
   function handleDataResult(result) {
+    hasQueryCondition.value = checkHasQueryCondition();
     let total = 0;
     if (Number(result.total) > 0) {
       if (onlineTableContext.isTree() === true) {
         dataSource.value = getTreeDataByResult(result.records);
-        nextTick(() => {
-          loadDataByExpandedRows(dataSource.value);
-        });
+        // update-begin--author:liusq---date:20260807---for：【树表查询】查询时不回填历史展开节点的无关子级数据
+        if (hasTreeQueryCondition()) {
+          expandedRowKeys.value = [];
+        } else {
+          nextTick(() => {
+            loadDataByExpandedRows(dataSource.value);
+          });
+        }
+        // update-end--author:liusq---date:20260807---for：【树表查询】查询时不回填历史展开节点的无关子级数据
       } else {
         // update-begin--author:liaozhiyang---date:20250508---for：【issues/8168】id重复排序数据重了
         dataSource.value = [];
@@ -579,20 +606,35 @@ export function useOnlineTableContext(params: any = {}) {
       pagination.value = { ...pagination.value, current: parameter.mode == 'search' || !pagination.value.current ? 1 : pagination.value.current };
       // update-end--author:liaozhiyang---date:20231207---for：【QQYUN-7414】online操作除了查询其他数据刷新都是当前页（包括新增）
     }
-    // update-begin--author:liaozhiyang---date:20231128---for：【QQYUN-7260】erp主表编辑时保存子表记录
-    if (params['themeTemplate'] !== ERP) {
+    // update-begin--author:liusq---date:20260713---for：【LHZP-118】搜索时清空主表选中，确保子表同步
+    if (parameter.mode === 'search') {
       onlineTableContext.clearSelectedRow();
+      // update-end--author:liaozhiyang---date:20260713---for：【LHZP-118】搜索时清空主表选中，确保子表同步
+    } else if (params['themeTemplate'] !== ERP) {
+      // update-begin--author:liaozhiyang---date:20231128---for：【QQYUN-7260】erp主表编辑时保存子表记录
+      onlineTableContext.clearSelectedRow();
+      // update-end--author:liaozhiyang---date:20231128---for：【QQYUN-7260】erp主表编辑时保存子表记录
     }
-    // update-end--author:liaozhiyang---date:20231128---for：【QQYUN-7260】erp主表编辑时保存子表记录
     //loading.value = true
     await loadData();
     //loading.value = false
   }
 
   //------------------------树形列表--------------------------
+  function hasTreeQueryCondition() {
+    const { queryParam, superQuery } = onlineTableContext;
+    const hasBasicQuery = !!queryParam && Object.values(queryParam).some((value) => value !== undefined && value !== null && value !== '');
+    return hasBasicQuery || (Array.isArray(superQuery?.params) && superQuery.params.length > 0);
+  }
+
   function getTreeDataByResult(result) {
     if (result) {
       return result.map((item) => {
+        // 查询结果已包含祖先链时保留真实子节点，不能再替换成懒加载占位节点
+        if (Array.isArray(item.children) && item.children.length > 0) {
+          item.children = getTreeDataByResult(item.children);
+          return item;
+        }
         //判断是否标记了带有子节点
         let hasChildrenField = onlineTableContext['hasChildrenField'];
         if (item[hasChildrenField] == '1') {
@@ -813,6 +855,7 @@ export function useOnlineTableContext(params: any = {}) {
     loading,
     reload,
     dataSource,
+    hasQueryCondition,
     pagination,
     tableReloading,
     handleSpecialConfig,

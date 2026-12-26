@@ -40,7 +40,6 @@ import org.jeecg.modules.base.service.BaseCommonService;
 import org.jeecg.modules.message.handle.impl.SystemSendMsgHandle;
 import org.jeecg.modules.system.entity.*;
 import org.jeecg.modules.system.mapper.*;
-import org.jeecg.modules.system.model.SysLoginModel;
 import org.jeecg.modules.system.model.SysUserSysDepPostModel;
 import org.jeecg.modules.system.model.SysUserSysDepartModel;
 import org.jeecg.modules.system.service.*;
@@ -197,8 +196,14 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 		//TODO 外部模拟登陆临时账号，列表不显示
 		queryWrapper.ne("username", "_reserve_user_external");
         // 代码逻辑说明: 【JHHB-765】需要能设置排序---
-        queryWrapper.orderByAsc("sort");
-        queryWrapper.orderByDesc("create_time");
+        // 逐字段判断是否已由 QueryGenerator 追加，避免 ORDER BY 出现重复列（SQL Server 报错 169）
+        String column = req.getParameter("column");
+        if (!"sort".equals(column)) {
+            queryWrapper.orderByAsc("sort");
+        }
+        if (!"create_time".equals(column) && !"createTime".equals(column)) {
+            queryWrapper.orderByDesc("create_time");
+        }
 		Page<SysUser> page = new Page<SysUser>(pageNo, pageSize);
 		IPage<SysUser> pageList = this.page(page, queryWrapper);
 
@@ -208,49 +213,90 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 		List<String> userIds = pageList.getRecords().stream().map(SysUser::getId).collect(Collectors.toList());
 		if (userIds != null && userIds.size() > 0) {
 			Map<String, String> useDepNames = this.getDepNamesByUserIds(userIds);
+
+			//update-begin---author:scott ---date:20260701  for：【性能优化】listAll接口N+1查询改造，批量预加载关联数据消除N+1-----------
+			// 批量查询所属部门IDs（消除N+1：N次queryDepartsByUserId → 1次批量查询）
+			List<SysUserDepartIdVo> departIdVos = sysDepartMapper.queryDepartIdVosByUserIds(userIds);
+			Map<String, List<String>> userDepartIdsMap = new HashMap<>();
+			for (SysUserDepartIdVo vo : departIdVos) {
+				if (vo.getUserId() != null && vo.getDepartId() != null) {
+					userDepartIdsMap.computeIfAbsent(vo.getUserId(), k -> new ArrayList<>()).add(vo.getDepartId());
+				}
+			}
+
+			// 批量查询租户IDs（消除N+1：N次getTenantIdsByUserId → 1次批量查询）
+			List<SysUserTenantIdVo> tenantIdVos = userTenantMapper.getTenantIdVosByUserIds(userIds);
+			Map<String, List<Integer>> userTenantIdsMap = new HashMap<>();
+			for (SysUserTenantIdVo vo : tenantIdVos) {
+				if (vo.getUserId() != null && vo.getTenantId() != null) {
+					userTenantIdsMap.computeIfAbsent(vo.getUserId(), k -> new ArrayList<>()).add(vo.getTenantId());
+				}
+			}
+
+			// 批量查询职位IDs（消除N+1：N次getPositionIdByUserTenantId → 1次批量查询）
+			// 代码逻辑说明: 【QQYUN-7028】用户职务保存后未回显---
+			Integer posTenantId = null;
+			if (MybatisPlusSaasConfig.OPEN_SYSTEM_TENANT_CONTROL) {
+				posTenantId = oConvertUtils.getInt(TenantContext.getTenant(), 0);
+			}
+			List<SysUserPositionVo> positionVos = sysUserPositionMapper.getPositionIdsByUserIds(userIds, posTenantId);
+			Map<String, List<String>> userPositionIdsMap = new HashMap<>();
+			for (SysUserPositionVo vo : positionVos) {
+				if (vo.getUserId() != null && vo.getId() != null) {
+					userPositionIdsMap.computeIfAbsent(vo.getUserId(), k -> new ArrayList<>()).add(vo.getId());
+				}
+			}
+
+			// 批量查询兼职岗位IDs（消除N+1：N次getDepPostByUserId → 1次批量查询）
+			List<SysUserDepPostVo> depPostVos = depPostMapper.getDepPostByUserIds(userIds);
+			Map<String, List<String>> userDepPostIdsMap = new HashMap<>();
+			for (SysUserDepPostVo vo : depPostVos) {
+				if (vo.getUserId() != null && vo.getDepId() != null) {
+					userDepPostIdsMap.computeIfAbsent(vo.getUserId(), k -> new ArrayList<>()).add(vo.getDepId());
+				}
+			}
+
+			// 批量查询钉钉绑定状态（消除N+1：SAAS模式下N次list → 1次批量查询）
+			Map<String, Boolean> userBindThirdMap = new HashMap<>();
+			if (MybatisPlusSaasConfig.OPEN_SYSTEM_TENANT_CONTROL) {
+				LambdaQueryWrapper<SysThirdAccount> thirdQuery = new LambdaQueryWrapper<>();
+				thirdQuery.in(SysThirdAccount::getSysUserId, userIds);
+				thirdQuery.eq(SysThirdAccount::getTenantId, tenantId);
+				thirdQuery.eq(SysThirdAccount::getThirdType, MessageTypeEnum.DD.getType());
+				List<SysThirdAccount> accounts = sysThirdAccountService.list(thirdQuery);
+				for (SysThirdAccount acc : accounts) {
+					userBindThirdMap.put(acc.getSysUserId(), true);
+				}
+			}
+
 			pageList.getRecords().forEach(item -> {
 				item.setOrgCodeTxt(useDepNames.get(item.getId()));
-				//增加所属部门id,前台需要展示
-                List<String> departs = sysDepartMapper.queryDepartsByUserId(item.getId());
-                if(oConvertUtils.isNotEmpty(departs)){
-                    item.setBelongDepIds(String.join(SymbolConstant.COMMA, departs));
-                }
-				//查询用户的租户ids
-				List<Integer> list = userTenantMapper.getTenantIdsByUserId(item.getId());
-				if (oConvertUtils.isNotEmpty(list)) {
-					item.setRelTenantIds(StringUtils.join(list.toArray(), SymbolConstant.COMMA));
+				// 所属部门IDs
+				List<String> departs = userDepartIdsMap.getOrDefault(item.getId(), Collections.emptyList());
+				if (!departs.isEmpty()) {
+					item.setBelongDepIds(String.join(SymbolConstant.COMMA, departs));
+				}
+				// 租户IDs
+				List<Integer> tenants = userTenantIdsMap.getOrDefault(item.getId(), Collections.emptyList());
+				if (!tenants.isEmpty()) {
+					item.setRelTenantIds(StringUtils.join(tenants.toArray(), SymbolConstant.COMMA));
 				} else {
 					item.setRelTenantIds("");
 				}
-				Integer posTenantId = null;
+				// 职位IDs
+				List<String> positions = userPositionIdsMap.getOrDefault(item.getId(), Collections.emptyList());
+				item.setPost(CommonUtils.getSplitText(positions, SymbolConstant.COMMA));
+				// 钉钉绑定状态
 				if (MybatisPlusSaasConfig.OPEN_SYSTEM_TENANT_CONTROL) {
-					posTenantId = oConvertUtils.getInt(TenantContext.getTenant(), 0);;		
+					item.setIzBindThird(userBindThirdMap.getOrDefault(item.getId(), false));
 				}
-				//查询用户职位关系表(获取租户下面的)
-				// 代码逻辑说明: 【QQYUN-7028】用户职务保存后未回显---
-				List<String> positionList =  sysUserPositionMapper.getPositionIdByUserTenantId(item.getId(),posTenantId);
-				item.setPost(CommonUtils.getSplitText(positionList,SymbolConstant.COMMA));
-				
-				//是否根据租户隔离(敲敲云用户列表专用，用于展示是否同步钉钉)
-				if (MybatisPlusSaasConfig.OPEN_SYSTEM_TENANT_CONTROL) {
-					//查询账号表是否已同步钉钉
-					LambdaQueryWrapper<SysThirdAccount> query = new LambdaQueryWrapper<>();
-					query.eq(SysThirdAccount::getSysUserId,item.getId());
-					query.eq(SysThirdAccount::getTenantId, tenantId);
-					//目前只有同步钉钉
-					query.eq(SysThirdAccount::getThirdType, MessageTypeEnum.DD.getType());
-					//不为空代表已同步钉钉
-					List<SysThirdAccount> account = sysThirdAccountService.list(query);
-					if(CollectionUtil.isNotEmpty(account)){
-						item.setIzBindThird(true);
-					}
+				// 兼职岗位IDs
+				List<String> depPosts = userDepPostIdsMap.getOrDefault(item.getId(), Collections.emptyList());
+				if (!depPosts.isEmpty()) {
+					item.setOtherDepPostId(StringUtils.join(depPosts.toArray(), SymbolConstant.COMMA));
 				}
-                //查询部门的兼职岗位
-                List<String> depPostList = depPostMapper.getDepPostByUserId(item.getId());
-                if(CollectionUtil.isNotEmpty(depPostList)){
-                    item.setOtherDepPostId(StringUtils.join(depPostList.toArray(), SymbolConstant.COMMA));
-                }
-            });
+			});
+			//update-end---author:scott ---date:20260701  for：【性能优化】listAll接口N+1查询改造，批量预加载关联数据消除N+1-----------
 		}
 
 		result.setSuccess(true);
@@ -380,19 +426,36 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 		//只有 X-Version=v3 的时候，才读取sys_role_index表获取角色首页配置
 		boolean isV3 = CommonConstant.VERSION_V3.equals(version);
 		if (isV3) {
-			//1.先查询 用户USER级别 的所有首页配置
 			if(oConvertUtils.isNotEmpty(username)){
-				LambdaQueryWrapper<SysRoleIndex> routeIndexUserQuery = new LambdaQueryWrapper<>();
-				//角色首页状态0：未开启  1：开启
-				routeIndexUserQuery.eq(SysRoleIndex::getStatus, CommonConstant.STATUS_1);
-				routeIndexUserQuery.eq(SysRoleIndex::getRelationType, CommonConstant.HOME_RELATION_USER);
-				routeIndexUserQuery.eq(SysRoleIndex::getRoleCode, username);
-				//优先级正序排序
-				routeIndexUserQuery.orderByAsc(SysRoleIndex::getPriority);
-				List<SysRoleIndex> list = sysRoleIndexService.list(routeIndexUserQuery);
-				if (CollectionUtils.isNotEmpty(list)) {
-					roleIndex = list.get(0);
-				}else{
+				//update-begin---author:lvdandan ---date:20260901  for：【LHZP-1145】【vue3】首页配置，用户和角色应该需支持多选
+				//1.先查询 用户USER级别 的所有首页配置
+				LambdaQueryWrapper<SysRoleIndex> personalIndexQuery = new LambdaQueryWrapper<>();
+				personalIndexQuery.eq(SysRoleIndex::getRelationType, CommonConstant.HOME_RELATION_USER);
+				personalIndexQuery.eq(SysRoleIndex::getRoleCode, username);
+				personalIndexQuery.eq(SysRoleIndex::getStatus, CommonConstant.STATUS_1);
+				personalIndexQuery.orderByAsc(SysRoleIndex::getPriority);
+				List<SysRoleIndex> personalIndexList = sysRoleIndexService.list(personalIndexQuery);
+				List<SysRoleIndex> list = Collections.emptyList();
+				boolean queryRoleIndex = true;
+				if (CollectionUtils.isNotEmpty(personalIndexList)) {
+					roleIndex = personalIndexList.get(0);
+					queryRoleIndex = false;
+				} else {
+					LambdaQueryWrapper<SysRoleIndex> routeIndexUserQuery = new LambdaQueryWrapper<>();
+					//角色首页状态0：未开启  1：开启
+					routeIndexUserQuery.eq(SysRoleIndex::getStatus, CommonConstant.STATUS_1);
+					routeIndexUserQuery.eq(SysRoleIndex::getRelationType, CommonConstant.HOME_RELATION_USER);
+					//优先级正序排序
+					routeIndexUserQuery.orderByAsc(SysRoleIndex::getPriority);
+					list = sysRoleIndexService.list(routeIndexUserQuery).stream()
+							.filter(item -> containsAnyRelationCode(item.getRoleCode(), Collections.singleton(username)))
+							.collect(Collectors.toList());
+					if (CollectionUtils.isNotEmpty(list)) {
+						roleIndex = list.get(0);
+						queryRoleIndex = false;
+					}
+				}
+				if (queryRoleIndex) {
 				   //2.用户没有配置，再查询 角色ROLE级别 的所有首页配置
 					LambdaQueryWrapper<SysRoleIndex> routeIndexQuery = new LambdaQueryWrapper<>();
 					//角色首页状态0：未开启  1：开启
@@ -404,13 +467,12 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 					String componentUrl = RoleIndexConfigEnum.getIndexByRoles(roles);
 					roleIndex = new SysRoleIndex(componentUrl);
 					//用户所有角色
-					// 代码逻辑说明: [QQYUN-13187]【新用户登录报错】没有添加角色时 报错
-					if(CollectionUtil.isNotEmpty(roles)){
-						routeIndexQuery.in(SysRoleIndex::getRoleCode, roles);
-					}
 					//优先级正序排序
 					routeIndexQuery.orderByAsc(SysRoleIndex::getPriority);
-					list = sysRoleIndexService.list(routeIndexQuery);
+					list = sysRoleIndexService.list(routeIndexQuery).stream()
+							.filter(item -> containsAnyRelationCode(item.getRoleCode(), roles))
+							.collect(Collectors.toList());
+					//update-end---author:lvdandan ---date:20260901  for：【LHZP-1145】【vue3】首页配置，用户和角色应该需支持多选
 					if (CollectionUtils.isNotEmpty(list)) {
 						roleIndex = list.get(0);
 					}
@@ -428,6 +490,27 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 			}
 		}
 		return roleIndex;
+	}
+
+	/**
+	 * 判断逗号分隔的关联编码是否与目标编码存在交集
+	 *
+	 * @param relationCodes 逗号分隔的用户或角色编码
+	 * @param targetCodes 目标用户或角色编码
+	 * @return true：存在匹配编码，false：不存在匹配编码
+	 */
+	private boolean containsAnyRelationCode(String relationCodes, Collection<String> targetCodes) {
+		if (oConvertUtils.isEmpty(relationCodes) || CollectionUtil.isEmpty(targetCodes)) {
+			return false;
+		}
+		Set<String> relationCodeSet = Arrays.stream(relationCodes.split(SymbolConstant.COMMA))
+				.map(String::trim)
+				.filter(oConvertUtils::isNotEmpty)
+				.collect(Collectors.toSet());
+		return targetCodes.stream()
+				.filter(oConvertUtils::isNotEmpty)
+				.map(String::trim)
+				.anyMatch(relationCodeSet::contains);
 	}
 
 	/**
@@ -543,9 +626,21 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 	}
 
 	@Override
-	public IPage<SysUser> getUserByDepIds(Page<SysUser> page, List<String> departIds, String username) {
-		return userMapper.getUserByDepIds(page, departIds,username);
-	}
+	public IPage<SysUser> getUserByDepIds(Page<SysUser> page, List<String> departIds, String username, String realname) {
+        //update-begin---author:wangshuai ---date:20260811  for：[LHZP-1141]【系统管理】我的部门编辑用户关联信息未正确回显------------
+        IPage<SysUser> pageList = userMapper.getUserByDepIds(page, departIds, username, realname);
+		List<String> userIds = pageList.getRecords().stream().map(SysUser::getId).collect(Collectors.toList());
+		if (CollectionUtil.isEmpty(userIds)) {
+			return pageList;
+		}
+		pageList.getRecords().forEach(item -> {
+			List<String> depPostList = depPostMapper.getDepPostByUserId(item.getId());
+			item.setOtherDepPostId(CollectionUtil.isNotEmpty(depPostList)
+					? StringUtils.join(depPostList.toArray(), SymbolConstant.COMMA) : "");
+		});
+		return pageList;
+        //update-end---author:wangshuai ---date:20260811  for：[LHZP-1141]【系统管理】我的部门编辑用户关联信息未正确回显------------
+    }
 
 	@Override
 	public Map<String, String> getDepNamesByUserIds(List<String> userIds) {
@@ -714,6 +809,38 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 		}
 		return result;
 	}
+
+	//update-begin---author:scott ---date:20261014  for：【安全 GHSA-6mmg-j26w-hxfx】登录失败计数与密码校验统一，用户不存在也计入失败次数，防止用户枚举-----------
+	@Override
+	public boolean verifyLoginPassword(SysUser sysUser, String username, String password) {
+		if (sysUser == null) {
+			baseCommonService.addLog("用户登录失败，用户不存在！", CommonConstant.LOG_TYPE_1, null);
+			addLoginFailOvertimes(username);
+			return false;
+		}
+		String userpassword = PasswordUtil.encrypt(username, password, sysUser.getSalt());
+		if (!userpassword.equals(sysUser.getPassword())) {
+			addLoginFailOvertimes(username);
+			return false;
+		}
+		return true;
+	}
+
+	@Override
+	public boolean isLoginFailOvertimes(String key) {
+		Object failTime = redisUtil.get(CommonConstant.LOGIN_FAIL + key);
+		return failTime != null && Integer.parseInt(failTime.toString()) > 5;
+	}
+
+	@Override
+	public void addLoginFailOvertimes(String key) {
+		String redisKey = CommonConstant.LOGIN_FAIL + key;
+		Object failTime = redisUtil.get(redisKey);
+		int val = failTime != null ? Integer.parseInt(failTime.toString()) : 0;
+		// 10分钟，一分钟为60s
+		redisUtil.set(redisKey, ++val, 600);
+	}
+	//update-end---author:scott ---date:20261014  for：【安全 GHSA-6mmg-j26w-hxfx】登录失败计数与密码校验统一，用户不存在也计入失败次数，防止用户枚举-----------
 
 	@Override
 	public List<SysUser> queryLogicDeleted() {
@@ -2199,6 +2326,11 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 			log.warn("--------[警告] IP地址:{}, 短信接口请求太多-------", clientIp);
 			throw new JeecgBootException("短信接口请求太多，请稍后再试！", CommonConstant.PHONE_SMS_FAIL_CODE);
 		}
+		//update-begin---author:scott ---date:20261013  for：【安全 GHSA-5qr3-c98m-9767】增加按手机号限流-----------
+		if(!DySmsLimit.canSendSmsToPhone(phone)){
+			throw new JeecgBootException("短信发送过于频繁，请稍后再试！", CommonConstant.PHONE_SMS_FAIL_CODE);
+		}
+		//update-end---author:scott ---date:20261013  for：【安全 GHSA-5qr3-c98m-9767】增加按手机号限流-----------
 		
 		//随机数
 		String captcha = RandomUtil.randomNumbers(6);
@@ -2324,6 +2456,14 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
                             if(null == sysUser.getStatus()){
                                 sysUser.setStatus(CommonConstant.STATUS_1_INT);
                             }
+							if(null == sysUser.getSort()){
+								sysUser.setSort(CommonConstant.DEFAULT_USER_SORT);
+							}
+							//update-begin---author:wangshuai---date:20260805---for:【LHZP-1185】导入用户 隐藏联系方式默认应该为否---
+							if (oConvertUtils.isEmpty(sysUser.getIzHideContact())) {
+								sysUser.setIzHideContact(CommonConstant.STATUS_0);
+							}
+							//update-end---author:wangshuai---date:20260805---for:【LHZP-1185】导入用户 隐藏联系方式默认应该为否---
                             this.save(sysUser);
                         }
                         //添加部门
@@ -2457,9 +2597,10 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
                         parentId = sysDepart.getId();
                     } else {
                         //不存在需要去查询
-                        List<SysDepart> departPageByName = sysDepartMapper.getDepartPageByName(page, name, tenantId, parentId);
+						//update-begin---author:wangshuai---date:20260805---for:【LHZP-1071】系统用户导入复用已有公司和部门---
+						SysDepart importDepart = this.getImportDepartByName(name, tenantId, parentId);
                         //部门为空需要新增部门
-                        if (CollectionUtil.isEmpty(departPageByName)) {
+						if (null == importDepart) {
                             JSONObject formData = new JSONObject();
                             formData.put("parentId", parentId);
                             String[] codeArray = (String[]) FillRuleUtil.executeRule(FillRuleConstant.DEPART, formData);
@@ -2475,8 +2616,9 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
                             sysDepart.setOrgCategory(DepartCategoryEnum.getValueByName(category));
                             sysDepartMapper.insert(sysDepart);
                         } else {
-                            sysDepart = departPageByName.get(0);
+							sysDepart = importDepart;
                         }
+						//update-end---author:wangshuai---date:20260805---for:【LHZP-1071】系统用户导入复用已有公司和部门---
                         //父级id不为空那么就将父级部门改成不是叶子节点
                         if (oConvertUtils.isNotEmpty(parentId)) {
                             sysDepartMapper.setMainLeaf(parentId, CommonConstant.NOT_LEAF);
@@ -2523,23 +2665,65 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
         if(mainDepPostName.contains(SymbolConstant.COMMA)){
             mainDepPostName = mainDepPostName.split(SymbolConstant.COMMA)[0];
         }
-        //当前部门下已经存在岗位就不需要再次添加岗位了
-        if (null == postMap || !postMap.containsKey(mainDepPostName + depId)) {
-            //根据父级部门id和职务名称查找岗位id
-            String departId = sysDepartMapper.getDepIdByDepIdAndPostName(depId, postName);
-            //不存在新增岗位
-            if (oConvertUtils.isEmpty(departId) ) {
-                //添加部门岗位信息
-                departId = this.addCommontDepartPost(depId, tenantId, mainDepPostName, postionMap, postName, postMap);
-            }
-            if(oConvertUtils.isNotEmpty(departId)){
-                //更新用户主岗位
-                SysUser user = new SysUser();
-                user.setId(userId);
-                user.setMainDepPostId(departId);
-                userMapper.updateById(user); 
-            }
+        //update-begin---wangshuai---date:20260804  for：[LHZP-1071]1.已有的公司和部门又重新创建了 2.岗位上的职级和上级岗位没配对------------
+        String departId = this.getOrCreateDepartPost(depId, tenantId, mainDepPostName, postName, postMap, postionMap);
+        if(oConvertUtils.isNotEmpty(departId)){
+            //无论岗位是新增还是复用，都要为当前用户设置主岗位
+            SysUser user = new SysUser();
+            user.setId(userId);
+            user.setMainDepPostId(departId);
+            userMapper.updateById(user);
         }
+        //update-end---author:wangshuai ---date:20260804  for：[LHZP-1071]1.已有的公司和部门又重新创建了 2.岗位上的职级和上级岗位没配对------------
+    }
+
+    /**
+     * 获取或创建部门岗位；复用已有岗位时保留其上级岗位关系，并同步职级。
+     */
+    private String getOrCreateDepartPost(String depId, Integer tenantId, String departPostName, String postName, Map<String, String> postMap, Map<String, String> positionMap) {
+        String postMapKey = departPostName + depId;
+        String departPostId = postMap.get(postMapKey);
+        if (oConvertUtils.isEmpty(departPostId)) {
+            //更具部门id和岗位名称查询部门岗位id
+			//update-begin---author:wangshuai---date:20260805---for:【LHZP-1071】系统用户导入按租户和部门复用已有岗位---
+			departPostId = this.getImportDepartPostId(depId, departPostName, tenantId);
+			//update-end---author:wangshuai---date:20260805---for:【LHZP-1071】系统用户导入按租户和部门复用已有岗位---
+        }
+        if (oConvertUtils.isEmpty(departPostId)) {
+            //添加部门岗位
+            return this.addCommontDepartPost(depId, tenantId, departPostName, positionMap, postName, postMap);
+        }
+        postMap.put(postMapKey, departPostId);
+        //获取职级并更新
+        String positionId = this.getPositionId(tenantId, postName, positionMap);
+        //更新部门职级
+        if (oConvertUtils.isNotEmpty(positionId)) {
+            SysDepart departPost = new SysDepart();
+            departPost.setId(departPostId);
+            departPost.setPositionId(positionId);
+            sysDepartMapper.updateById(departPost);
+        }
+        return departPostId;
+    }
+
+    /**
+     * 根据职级名称获取职级ID，并缓存本次导入结果。
+     * @param positionMap 存放职级的map
+     * @param postName 岗位名称
+     * @param tenantId 租户id
+     */
+    private String getPositionId(Integer tenantId, String postName, Map<String, String> positionMap) {
+		//update-begin---author:wangshuai---date:20260805---for:【LHZP-1071】系统用户导入职级名称去除首尾空格---
+		if (oConvertUtils.isEmpty(postName)) {
+			return "";
+		}
+		//update-end---author:wangshuai---date:20260805---for:【LHZP-1071】系统用户导入职级名称去除首尾空格---
+        if (positionMap.containsKey(postName)) {
+            return positionMap.get(postName);
+        }
+        String positionId = this.getSysPosition(tenantId, postName);
+        positionMap.put(postName, positionId);
+        return positionId;
     }
 
     /**
@@ -2570,15 +2754,10 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
         sysDepart.setStatus(CommonConstant.STATUS_1);
         sysDepart.setOrgCategory(DepartCategoryEnum.DEPART_CATEGORY_POST.getValue());
         //获取职级id
-        String positionId = "";
-        if (postionMap.containsKey(postName)) {
-            positionId = postionMap.get(postName);
-        } else {
-            //根据租户id和职级名称获取职级id
-            positionId = this.getSysPosition(tenantId, postName);
-        }
+        //update-begin---wangshuai---date:20260804  for：[LHZP-1071]1.已有的公司和部门又重新创建了 2.岗位上的职级和上级岗位没配对------------
+        String positionId = this.getPositionId(tenantId, postName, postionMap);
+        //update-end---wangshuai---date:20260804  for：[LHZP-1071]1.已有的公司和部门又重新创建了 2.岗位上的职级和上级岗位没配对------------
         sysDepart.setPositionId(positionId);
-        postionMap.put(postName, positionId);
         sysDepartMapper.insert(sysDepart);
         sysDepartMapper.setMainLeaf(depId, CommonConstant.NOT_LEAF);
         postMap.put(mainDepPostName + depId, sysDepart.getId());
@@ -2600,14 +2779,9 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
     private void insertOtherDepartPost(String userId, String depId, String postName, String otherDepPostName, Map<String, String> postMap, Integer tenantId, Map<String, String> positionMap) {
         String[] otherDepPostNames = otherDepPostName.split(SymbolConstant.SEMICOLON);
         for (int i = 0; i < otherDepPostNames.length; i++) {
-            //当前部门下已经存在岗位就不需要再次添加岗位了
-            String departId = "";
-            if (null == postMap || !postMap.containsKey(otherDepPostNames[i] + depId)) {
-                //不存在时新增部门岗位
-                departId = this.addCommontDepartPost(depId, tenantId, otherDepPostNames[i], positionMap, postName, postMap);
-            } else {
-                departId = postMap.get(otherDepPostNames[i] + depId);
-            }
+            //update-begin---wangshuai---date:20260804  for：[LHZP-1071]1.已有的公司和部门又重新创建了 2.岗位上的职级和上级岗位没配对------------
+            String departId = this.getOrCreateDepartPost(depId, tenantId, otherDepPostNames[i], postName, postMap, positionMap);
+            //update-end---wangshuai---date:20260804  for：[LHZP-1071]1.已有的公司和部门又重新创建了 2.岗位上的职级和上级岗位没配对------------
             //插入用岗位第三方中间表
             if (oConvertUtils.isNotEmpty(departId)) {
                 try {
@@ -2628,14 +2802,66 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
      * @return
      */
     private String getSysPosition(Integer tenantId, String postName) {
-        tenantId = oConvertUtils.getInt(tenantId,0);
+		//update-begin---author:wangshuai---date:20260805---for:【LHZP-1071】系统用户导入按租户匹配组织、岗位和职级---
+		Integer normalizedTenantId = oConvertUtils.getInt(tenantId,0);
         Page<SysPosition> page = new Page<>(1, 1);
-        List<String> namePage = sysPositionMapper.getPositionIdByName(postName, tenantId, page);
-        if (CollectionUtil.isNotEmpty(namePage)) {
-            return namePage.get(0);
+		LambdaQueryWrapper<SysPosition> queryWrapper = new LambdaQueryWrapper<>();
+		queryWrapper.eq(SysPosition::getName, postName).orderByDesc(SysPosition::getCreateTime);
+		if (MybatisPlusSaasConfig.OPEN_SYSTEM_TENANT_CONTROL) {
+			queryWrapper.eq(SysPosition::getTenantId, normalizedTenantId);
+		} else {
+			queryWrapper.and(wrapper -> wrapper.eq(SysPosition::getTenantId, normalizedTenantId).or().isNull(SysPosition::getTenantId));
+		}
+		IPage<SysPosition> positionPage = sysPositionMapper.selectPage(page, queryWrapper);
+		if (CollectionUtil.isNotEmpty(positionPage.getRecords())) {
+			return positionPage.getRecords().get(0).getId();
+        //update-end---author:wangshuai---date:20260805---for:【LHZP-1071】系统用户导入按租户匹配组织、岗位和职级---
         }
         return "";
     }
+
+	/**
+	 * 按导入所属租户和完整父子层级匹配已有公司或部门。
+	 */
+	private SysDepart getImportDepartByName(String departName, Integer tenantId, String parentId) {
+		LambdaQueryWrapper<SysDepart> queryWrapper = new LambdaQueryWrapper<>();
+		queryWrapper.eq(SysDepart::getDepartName, departName)
+				.eq(SysDepart::getDelFlag, String.valueOf(CommonConstant.DEL_FLAG_0))
+				.and(wrapper -> wrapper.ne(SysDepart::getOrgCategory, DepartCategoryEnum.DEPART_CATEGORY_POST.getValue()).or().isNull(SysDepart::getOrgCategory))
+				.orderByDesc(SysDepart::getCreateTime);
+		if (oConvertUtils.isNotEmpty(parentId)) {
+			queryWrapper.eq(SysDepart::getParentId, parentId);
+		} else {
+			queryWrapper.and(wrapper -> wrapper.isNull(SysDepart::getParentId).or().eq(SysDepart::getParentId, ""));
+		}
+		if (MybatisPlusSaasConfig.OPEN_SYSTEM_TENANT_CONTROL) {
+			queryWrapper.eq(SysDepart::getTenantId, tenantId);
+		} else {
+			queryWrapper.and(wrapper -> wrapper.eq(SysDepart::getTenantId, tenantId).or().isNull(SysDepart::getTenantId));
+		}
+		IPage<SysDepart> departPage = sysDepartMapper.selectPage(new Page<>(1, 1), queryWrapper);
+		return CollectionUtil.isEmpty(departPage.getRecords()) ? null : departPage.getRecords().get(0);
+	}
+
+	/**
+	 * 按导入所属租户、部门和岗位名称匹配已有岗位。
+	 */
+	private String getImportDepartPostId(String parentId, String postName, Integer tenantId) {
+		LambdaQueryWrapper<SysDepart> queryWrapper = new LambdaQueryWrapper<>();
+		queryWrapper.select(SysDepart::getId)
+				.eq(SysDepart::getParentId, parentId)
+				.eq(SysDepart::getDepartName, postName)
+				.eq(SysDepart::getOrgCategory, DepartCategoryEnum.DEPART_CATEGORY_POST.getValue())
+				.eq(SysDepart::getDelFlag, String.valueOf(CommonConstant.DEL_FLAG_0))
+				.orderByDesc(SysDepart::getCreateTime);
+		if (MybatisPlusSaasConfig.OPEN_SYSTEM_TENANT_CONTROL) {
+			queryWrapper.eq(SysDepart::getTenantId, tenantId);
+		} else {
+			queryWrapper.and(wrapper -> wrapper.eq(SysDepart::getTenantId, tenantId).or().isNull(SysDepart::getTenantId));
+		}
+		IPage<SysDepart> postPage = sysDepartMapper.selectPage(new Page<>(1, 1), queryWrapper);
+		return CollectionUtil.isEmpty(postPage.getRecords()) ? "" : postPage.getRecords().get(0).getId();
+	}
     //================================================================ end 【用户导入】导入时 部门添加层级不对了======================================================================
     
     private void saveChargeDepart(SysUser sysUser, String departIds, Map<String, SysDepart> departMap) {
@@ -2793,7 +3019,15 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
             List<String> userIds = sysDepartModels.stream().map(SysUserSysDepPostModel::getId).toList();
             //获取部门名称
             Map<String, String> useDepNames = this.getDepNamesByUserIds(userIds);
+            //update-begin---author:wangshuai ---date:20261030  for：【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作-----------
+            //当前部门/岗位下的用户（列表中还包含下级部门、岗位的用户）
+            Set<String> currentDepartPostUserIds = this.getCurrentDepartPostUserIdsByOrgCode(orgCode, userIds);
+            //update-end---author:wangshuai ---date:20261030  for：【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作-----------
             sysDepartModels.forEach(item -> {
+                //update-begin---author:wangshuai ---date:20261030  for：【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作-----------
+                //追加是否为当前部门或当前职位下的用户，前端才会显示移出的操作按钮
+                item.setIzCurrentDepartPost(currentDepartPostUserIds.contains(item.getId()));
+                //update-end---author:wangshuai ---date:20261030  for：【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作-----------
                 List<String> positionList = sysUserPositionMapper.getPositionIdByUserId(item.getId());
                 item.setPost(CommonUtils.getSplitText(positionList,SymbolConstant.COMMA));
                 item.setOrgCodeTxt(useDepNames.get(item.getId()));
@@ -2812,6 +3046,314 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
             });
         }
         return page.setRecords(sysDepartModels);
+    }
+
+    /**
+     * 根据部门/岗位编码获取当前部门/岗位下的用户id（不含下级部门、岗位的用户）
+     *
+     * @param orgCode 部门/岗位编码
+     * @param userIds 用户id
+     * @return
+     * @author wangshuai
+     * @since 2026-10-30 【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作
+     */
+    private Set<String> getCurrentDepartPostUserIdsByOrgCode(String orgCode, List<String> userIds) {
+        if (oConvertUtils.isEmpty(orgCode)) {
+            return new HashSet<>();
+        }
+        LambdaQueryWrapper<SysDepart> departQuery = new LambdaQueryWrapper<>();
+        departQuery.eq(SysDepart::getOrgCode, orgCode);
+        SysDepart depart = sysDepartMapper.selectOne(departQuery);
+        if (depart == null) {
+            return new HashSet<>();
+        }
+        ///回去当前部门和岗位下的用户id
+        return this.getCurrentDepartPostUserIds(depart, userIds);
+    }
+
+    /**
+     * 获取当前部门/岗位下的用户id（不含下级部门、岗位的用户）
+     * 公司、子公司、部门：所属部门是当前部门；岗位：主岗位或兼职岗位是当前岗位
+     *
+     * @param depart  部门/岗位
+     * @param userIds 用户id
+     * @return
+     * @author wangshuai
+     * @since 2026-10-30 【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作
+     */
+    private Set<String> getCurrentDepartPostUserIds(SysDepart depart, List<String> userIds) {
+        Set<String> currentDepartPostUserIds = new HashSet<>();
+        if (CollectionUtil.isEmpty(userIds)) {
+            return currentDepartPostUserIds;
+        }
+        String depId = depart.getId();
+        boolean isPost = DepartCategoryEnum.DEPART_CATEGORY_POST.getValue().equals(depart.getOrgCategory());
+        if (isPost) {
+            //岗位：主岗位是当前岗位
+            LambdaQueryWrapper<SysUser> userQuery = new LambdaQueryWrapper<>();
+            userQuery.select(SysUser::getId);
+            userQuery.eq(SysUser::getMainDepPostId, depId);
+            userQuery.in(SysUser::getId, userIds);
+            List<SysUser> userList = userMapper.selectList(userQuery);
+            for (SysUser user : userList) {
+                currentDepartPostUserIds.add(user.getId());
+            }
+            //岗位：兼职岗位是当前岗位
+            LambdaQueryWrapper<SysUserDepPost> depPostQuery = new LambdaQueryWrapper<>();
+            depPostQuery.select(SysUserDepPost::getUserId);
+            depPostQuery.eq(SysUserDepPost::getDepId, depId);
+            depPostQuery.in(SysUserDepPost::getUserId, userIds);
+            List<String> depPostUserIds = depPostMapper.selectObjs(depPostQuery);
+            for (String depPostUserId : depPostUserIds) {
+                currentDepartPostUserIds.add(depPostUserId);
+            }
+        } else {
+            //公司、子公司、部门：所属部门是当前部门
+            LambdaQueryWrapper<SysUserDepart> userDepartQuery = new LambdaQueryWrapper<>();
+            userDepartQuery.select(SysUserDepart::getUserId);
+            userDepartQuery.eq(SysUserDepart::getDepId, depId);
+            userDepartQuery.in(SysUserDepart::getUserId, userIds);
+            List<String> departUserIds = sysUserDepartMapper.selectObjs(userDepartQuery);
+            for (String departUserId : departUserIds) {
+                currentDepartPostUserIds.add(departUserId);
+            }
+        }
+        return currentDepartPostUserIds;
+    }
+
+    /**
+     * 将用户移出部门或岗位（只删除关联关系，不删除用户）
+     *
+     * @param depId   部门或岗位id
+     * @param userIds 用户id
+     * @return 实际移出的用户id
+     * @author wangshuai
+     * @since 2026-10-30 【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作
+     */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    @CacheEvict(value = {CacheConstant.SYS_USERS_CACHE}, allEntries = true)
+    public List<String> removeDepartUser(String depId, List<String> userIds) {
+        List<String> removeUserIds = new ArrayList<>();
+        SysDepart depart = sysDepartMapper.selectById(depId);
+        if (depart == null) {
+            return removeUserIds;
+        }
+        //只移出当前部门/岗位下的用户，下级部门、岗位的用户不处理
+        Set<String> currentDepartPostUserIds = this.getCurrentDepartPostUserIds(depart, userIds);
+        if (currentDepartPostUserIds.isEmpty()) {
+            return removeUserIds;
+        }
+        removeUserIds.addAll(currentDepartPostUserIds);
+        boolean isPost = DepartCategoryEnum.DEPART_CATEGORY_POST.getValue().equals(depart.getOrgCategory());
+        //岗位
+        if (isPost) {
+            //step.1 移出岗位：清空主岗位
+            //使用LambdaUpdateWrapper，避免为空时受全局 updateStrategy 影响导致不更新
+            LambdaUpdateWrapper<SysUser> userUpdate = new LambdaUpdateWrapper<>();
+            userUpdate.in(SysUser::getId, removeUserIds);
+            userUpdate.eq(SysUser::getMainDepPostId, depId);
+            userUpdate.set(SysUser::getMainDepPostId, null);
+            userMapper.update(userUpdate);
+            //step.2 移出岗位：删除兼职岗位
+            LambdaQueryWrapper<SysUserDepPost> depPostQuery = new LambdaQueryWrapper<>();
+            depPostQuery.in(SysUserDepPost::getUserId, removeUserIds);
+            depPostQuery.eq(SysUserDepPost::getDepId, depId);
+            depPostMapper.delete(depPostQuery);
+        } else {
+            //step.1 移出公司、子公司、部门：删除所属部门关系
+            LambdaQueryWrapper<SysUserDepart> userDepartQuery = new LambdaQueryWrapper<>();
+            userDepartQuery.eq(SysUserDepart::getDepId, depId);
+            userDepartQuery.in(SysUserDepart::getUserId, removeUserIds);
+            sysUserDepartMapper.delete(userDepartQuery);
+            //step.2 清理已不在其它所属部门下的主岗位、兼职岗位（与用户编辑页修改所属部门时的规则一致），要在删除所属部门关系之后执行
+            //已不再当前部门、公司了 下面的岗位需要清掉，因为岗位是根据公司和部门来的
+            this.removeDepPostOutOfDepart(depart, removeUserIds);
+            //step.3 取消该部门的负责人（负责部门只能从所属部门中选择）
+            this.removeChargeDepart(depId, removeUserIds);
+        }
+        return removeUserIds;
+    }
+
+    /**
+     * 移出部门后，清理用户在该部门下、且已不在其它所属部门下的主岗位和兼职岗位
+     *
+     * @param depart  移出的部门
+     * @param userIds 用户id
+     * @author wangshuai
+     * @since 2026-10-30 【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作
+     */
+    private void removeDepPostOutOfDepart(SysDepart depart, List<String> userIds) {
+        //step.1 查询用户的主岗位
+        LambdaQueryWrapper<SysUser> userQuery = new LambdaQueryWrapper<>();
+        userQuery.select(SysUser::getId, SysUser::getMainDepPostId);
+        userQuery.in(SysUser::getId, userIds);
+        List<SysUser> userList = userMapper.selectList(userQuery);
+        //step.2 查询用户的兼职岗位
+        LambdaQueryWrapper<SysUserDepPost> depPostQuery = new LambdaQueryWrapper<>();
+        depPostQuery.select(SysUserDepPost::getId, SysUserDepPost::getUserId, SysUserDepPost::getDepId);
+        depPostQuery.in(SysUserDepPost::getUserId, userIds);
+        List<SysUserDepPost> depPostList = depPostMapper.selectList(depPostQuery);
+        //step.3 查询用户移出后剩余的所属部门
+        LambdaQueryWrapper<SysUserDepart> userDepartQuery = new LambdaQueryWrapper<>();
+        userDepartQuery.select(SysUserDepart::getUserId, SysUserDepart::getDepId);
+        userDepartQuery.in(SysUserDepart::getUserId, userIds);
+        List<SysUserDepart> userDepartList = sysUserDepartMapper.selectList(userDepartQuery);
+        //step.4 查询岗位和剩余所属部门的编号
+        Set<String> departIds = new HashSet<>();
+        //主岗位
+        for (SysUser user : userList) {
+            if (oConvertUtils.isNotEmpty(user.getMainDepPostId())) {
+                departIds.add(user.getMainDepPostId());
+            }
+        }
+        //兼职岗位
+        for (SysUserDepPost depPost : depPostList) {
+            departIds.add(depPost.getDepId());
+        }
+        //所属的用户部门
+        for (SysUserDepart userDepart : userDepartList) {
+            departIds.add(userDepart.getDepId());
+        }
+        if (departIds.isEmpty()) {
+            return;
+        }
+        //根据要删除的部门id查询部门编码
+        LambdaQueryWrapper<SysDepart> departQuery = new LambdaQueryWrapper<>();
+        departQuery.select(SysDepart::getId, SysDepart::getOrgCode);
+        departQuery.in(SysDepart::getId, departIds);
+        List<SysDepart> departList = sysDepartMapper.selectList(departQuery);
+        //key：部门/岗位id，value：编码
+        Map<String, String> orgCodeMap = new HashMap<>();
+        for (SysDepart sysDepart : departList) {
+            orgCodeMap.put(sysDepart.getId(), sysDepart.getOrgCode());
+        }
+        //key：用户id，value：用户剩余所属部门的编码
+        Map<String, List<String>> userOrgCodeMap = new HashMap<>();
+        for (SysUserDepart userDepart : userDepartList) {
+            String orgCode = orgCodeMap.get(userDepart.getDepId());
+            if (orgCode == null) {
+                continue;
+            }
+            List<String> userOrgCodes = userOrgCodeMap.get(userDepart.getUserId());
+            if (userOrgCodes == null) {
+                userOrgCodes = new ArrayList<>();
+                userOrgCodeMap.put(userDepart.getUserId(), userOrgCodes);
+            }
+            userOrgCodes.add(orgCode);
+        }
+        //step.5 清空主岗位
+        List<String> clearMainPostUserIds = new ArrayList<>();
+        for (SysUser user : userList) {
+            if (oConvertUtils.isEmpty(user.getMainDepPostId())) {
+                continue;
+            }
+            String postOrgCode = orgCodeMap.get(user.getMainDepPostId());
+            List<String> userOrgCodes = userOrgCodeMap.get(user.getId());
+            if (this.isDepPostOutOfDepart(postOrgCode, depart.getOrgCode(), userOrgCodes)) {
+                clearMainPostUserIds.add(user.getId());
+            }
+        }
+        if (!clearMainPostUserIds.isEmpty()) {
+            //使用LambdaUpdateWrapper，避免为空时受全局 updateStrategy 影响导致不更新
+            LambdaUpdateWrapper<SysUser> userUpdate = new LambdaUpdateWrapper<>();
+            userUpdate.in(SysUser::getId, clearMainPostUserIds);
+            userUpdate.set(SysUser::getMainDepPostId, null);
+            userMapper.update(userUpdate);
+        }
+        //step.6 删除兼职岗位
+        List<String> removeDepPostIds = new ArrayList<>();
+        for (SysUserDepPost depPost : depPostList) {
+            String postOrgCode = orgCodeMap.get(depPost.getDepId());
+            List<String> userOrgCodes = userOrgCodeMap.get(depPost.getUserId());
+            if (this.isDepPostOutOfDepart(postOrgCode, depart.getOrgCode(), userOrgCodes)) {
+                removeDepPostIds.add(depPost.getId());
+            }
+        }
+        if (!removeDepPostIds.isEmpty()) {
+            LambdaQueryWrapper<SysUserDepPost> removeDepPostQuery = new LambdaQueryWrapper<>();
+            removeDepPostQuery.in(SysUserDepPost::getId, removeDepPostIds);
+            depPostMapper.delete(removeDepPostQuery);
+        }
+    }
+
+    /**
+     * 岗位是否在移出的部门下，且已不在用户其它所属部门下
+     *
+     * @param postOrgCode   岗位编码 A01A01
+     * @param departOrgCode 移出的部门编码 A01
+     * @param userOrgCodes  用户剩余所属部门的编码
+     * @return
+     * @author wangshuai
+     * @since 2026-10-30 【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作
+     */
+    private boolean isDepPostOutOfDepart(String postOrgCode, String departOrgCode, List<String> userOrgCodes) {
+        //岗位不在移出的部门下，不处理
+        if (postOrgCode == null || !postOrgCode.startsWith(departOrgCode)) {
+            return false;
+        }
+        //用户已经没有其它所属部门
+        if (userOrgCodes == null) {
+            return true;
+        }
+        //岗位还在用户其它所属部门下，保留
+        for (String userOrgCode : userOrgCodes) {
+            //编码是逐级拼接的，岗位编码以所属部门的编码开头，就说明岗位在这个部门下
+            //例：公司 A01 下有部门 A01A01，部门下有岗位 A01A01A01，用户从部门 A01A01 移出
+            //用户还在公司 A01：A01A01A01 以 A01 开头，岗位还在公司下，返回 false，岗位保留
+            //用户只剩部门 A01A02：A01A01A01 不以 A01A02 开头，循环结束后返回 true，岗位移除
+            if (postOrgCode.startsWith(userOrgCode)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 取消用户在该部门的负责人
+     *
+     * @param depId   部门id
+     * @param userIds 用户id
+     * @author wangshuai
+     * @since 2026-10-30 【LHZP-1194】部门管理 用户列表 是不是少一个移出的操作
+     */
+    private void removeChargeDepart(String depId, List<String> userIds) {
+        LambdaQueryWrapper<SysUser> userQuery = new LambdaQueryWrapper<>();
+        userQuery.select(SysUser::getId, SysUser::getDepartIds);
+        userQuery.in(SysUser::getId, userIds);
+        userQuery.like(SysUser::getDepartIds, depId);
+        List<SysUser> userList = userMapper.selectList(userQuery);
+        for (SysUser user : userList) {
+            //去掉当前部门后的负责部门
+            List<String> newDepartIds = new ArrayList<>();
+            boolean isChargeDepart = false;
+            String[] departIds = user.getDepartIds().split(SymbolConstant.COMMA);
+            for (String departId : departIds) {
+                if (oConvertUtils.isEmpty(departId)) {
+                    continue;
+                }
+                if (departId.equals(depId)) {
+                    isChargeDepart = true;
+                } else {
+                    newDepartIds.add(departId);
+                }
+            }
+            //防止 like 匹配到其它部门id，不是当前部门的负责人时跳过
+            if (!isChargeDepart) {
+                continue;
+            }
+            //使用LambdaUpdateWrapper，避免为空时受全局 updateStrategy 影响导致不更新
+            LambdaUpdateWrapper<SysUser> userUpdate = new LambdaUpdateWrapper<>();
+            userUpdate.eq(SysUser::getId, user.getId());
+            if (newDepartIds.isEmpty()) {
+                //负责部门为空时，说明已经是普通用户
+                userUpdate.set(SysUser::getDepartIds, null);
+                userUpdate.set(SysUser::getUserIdentity, CommonConstant.USER_IDENTITY_1);
+            } else {
+                userUpdate.set(SysUser::getDepartIds, String.join(SymbolConstant.COMMA, newDepartIds));
+            }
+            userMapper.update(userUpdate);
+        }
     }
 
     /**
@@ -2897,70 +3439,83 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 		String loginType = jsonObject.getString("loginType");
 		String username = jsonObject.getString("username");
 		String source = oConvertUtils.getString(jsonObject.getString("source"),"PC");
+		//update-begin---author:scott ---date:20261014  for：【安全 GHSA-6mmg-j26w-hxfx】登录前查部门接口可匿名调用：增加失败计数与锁定，用户不存在与密码/验证码错误统一提示，防止无限次猜密码和爆破短信验证码；APP端（无图形验证码）保留跳过验证码，手机分支兼容captcha参数名-----------
 		// 手机号登录校验
 		if("phone".equalsIgnoreCase(loginType)){
 			String phone = jsonObject.getString("mobile");
-			//1.校验用户有效性
+			if (oConvertUtils.isEmpty(phone)) {
+				return Result.error("手机验证码错误");
+			}
+			if (isLoginFailOvertimes(phone)) {
+				return Result.error("该用户登录失败次数过多，请于10分钟后再次登录！");
+			}
+			//1.校验验证码（APP端短信验证码参数名为captcha）
 			SysUser sysUser = baseMapper.getUserByPhone(phone);
+			String smscode = oConvertUtils.getString(jsonObject.getString("smscode"), jsonObject.getString("captcha"));
+			Object code = redisUtil.get(CommonConstant.PHONE_REDIS_KEY_PRE + phone);
+			if (sysUser == null || oConvertUtils.isEmpty(smscode) || !smscode.equals(code)) {
+				addLoginFailOvertimes(phone);
+				return Result.error("手机验证码错误");
+			}
+			//2.校验用户有效性
 			result = this.checkUserIsEffective(sysUser);
 			if(!result.isSuccess()) {
 				return result;
-			}
-			//2.校验验证码
-			String smscode = jsonObject.getString("smscode");
-			String redisKey = CommonConstant.PHONE_REDIS_KEY_PRE+phone;
-			Object code = redisUtil.get(redisKey);
-			if (!smscode.equals(code)) {
-				return Result.error("手机验证码错误");
 			}
 			//3.当前登录账号
 			username = sysUser.getUsername();
 			String orgCode = sysUser.getOrgCode();
 			obj.put("currentOrgCode", orgCode);
 		}else{
+			if (oConvertUtils.isEmpty(username)) {
+				return Result.error("用户名或密码错误");
+			}
+			if (isLoginFailOvertimes(username)) {
+				return Result.error("该用户登录失败次数过多，请于10分钟后再次登录！");
+			}
 			String password  = AesEncryptUtil.resolvePassword(jsonObject.getString("password"));
 			log.debug("登录密码，原始密码:{}，解密密码:{}" , jsonObject.getString("password"), password);
-            // 手机端没有验证码，不做校验
+			String realKey = null;
+			// 手机端没有验证码，不做校验（靠失败计数与锁定防暴力破解，与/sys/mLogin一致）
 			if(!"APP".equalsIgnoreCase(source)){
 				// step.1 验证码check
-				SysLoginModel sysLoginModel = new SysLoginModel();
 				String inputCode = jsonObject.getString("inputCode");
 				String checkKey = jsonObject.getString("checkKey");
-				sysLoginModel.setCaptcha(inputCode);
-				sysLoginModel.setCheckKey(checkKey);
 				if (inputCode == null) {
 					result.error500("验证码无效");
 					return result;
 				}
 				String lowerCaseCaptcha = inputCode.toLowerCase();
-				String keyPrefix = Md5Util.md5Encode(sysLoginModel.getCheckKey() + jeecgBaseConfig.getSignatureSecret(), "utf-8");
-				String realKey = keyPrefix + lowerCaseCaptcha;
+				String keyPrefix = Md5Util.md5Encode(checkKey + jeecgBaseConfig.getSignatureSecret(), "utf-8");
+				realKey = keyPrefix + lowerCaseCaptcha;
 				Object checkCode = redisUtil.get(realKey);
 				if (checkCode == null || !checkCode.toString().equals(lowerCaseCaptcha)) {
-					log.warn("验证码错误，key= {} , Ui checkCode= {}, Redis checkCode = {}", sysLoginModel.getCheckKey(), lowerCaseCaptcha, checkCode);
+					log.warn("验证码错误，key= {} , Ui checkCode= {}, Redis checkCode = {}", checkKey, lowerCaseCaptcha, checkCode);
 					result.error500("验证码错误");
 					result.setCode(HttpStatus.PRECONDITION_FAILED.value());
 					return result;
 				}
 			}
 
-			// step.2 校验用户是否存在且有效
+			// step.2 校验用户名或密码是否正确（密码错误时作废验证码；密码正确时保留，随后的登录接口还要用）
 			SysUser sysUser = baseMapper.getUserByName(username);
-			result = this.checkUserIsEffective(sysUser);
-			if(!result.isSuccess()) {
+			if (!verifyLoginPassword(sysUser, username, password)) {
+				if (realKey != null) {
+					redisUtil.del(realKey);
+				}
+				result.error500("用户名或密码错误");
 				return result;
 			}
 
-			// step.3 校验用户名或密码是否正确
-			String userpassword = PasswordUtil.encrypt(username, password, sysUser.getSalt());
-			String syspassword = sysUser.getPassword();
-			if (!syspassword.equals(userpassword)) {
-				result.error500("用户名或密码错误");
+			// step.3 校验用户是否有效
+			result = this.checkUserIsEffective(sysUser);
+			if(!result.isSuccess()) {
 				return result;
 			}
 			String orgCode = sysUser.getOrgCode();
 			obj.put("currentOrgCode", orgCode);
 		}
+		//update-end---author:scott ---date:20261014  for：【安全 GHSA-6mmg-j26w-hxfx】登录前查部门接口可匿名调用：增加失败计数与锁定，用户不存在与密码/验证码错误统一提示，防止无限次猜密码和爆破短信验证码；APP端（无图形验证码）保留跳过验证码，手机分支兼容captcha参数名-----------
 		//  step.4 获取用户部门信息，仅限部门
 		List<SysDepart> departList = sysDepartMapper.queryDeptByUserAndCategory(username,DepartCategoryEnum.DEPART_CATEGORY_DEPART.getValue());
 		if (CollectionUtil.isNotEmpty(departList)) {
@@ -3045,8 +3600,8 @@ public class SysUserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impl
 	 * @return
 	 */
 	@Override
-	public IPage<SysUser> getUserByUgroupId(Page<SysUser> page, String groupId, String username, String realname) {
-		IPage<SysUser> userGroupList = userMapper.getUserByUgroupId(page, groupId, username,realname);
+	public IPage<SysUser> getUserByUgroupId(Page<SysUser> page, String groupId, String username, String realname, Integer status) {
+		IPage<SysUser> userGroupList = userMapper.getUserByUgroupId(page, groupId, username,realname,status);
 		List<SysUser> records = userGroupList.getRecords();
 		if (null != records && records.size() > 0) {
 			List<String> userIds = records.stream().map(SysUser::getId).collect(Collectors.toList());

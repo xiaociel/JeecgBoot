@@ -41,17 +41,16 @@
       </template>
     </a-alert>
     <a-spin :spinning="loading">
-      <a-input-search placeholder="按部门名称搜索…" style="margin-bottom: 10px" @search="onSearch" />
+      <a-input-search v-model:value="searchKeyword" placeholder="按部门名称搜索…" style="margin-bottom: 10px" @search="onSearch" />
       <!--组织机构树-->
       <template v-if="treeData.length > 0">
         <a-tree
-          v-if="!treeReloading"
           checkable
           :clickRowToExpand="false"
           :treeData="treeData"
           :selectedKeys="selectedKeys"
           :checkStrictly="checkStrictly"
-          :load-data="loadChildrenTreeData"
+          :load-data="isSearchResult ? undefined : loadChildrenTreeData"
           :checkedKeys="checkedKeys"
           v-model:expandedKeys="expandedKeys"
           @check="onCheck"
@@ -72,7 +71,7 @@
                 @confirm="onDelete(dataRef)"
                 @openChange="onVisibleChange"
               >
-                <TreeIcon :orgCategory="dataRef.orgCategory" :title="title"></TreeIcon>
+                <TreeIcon :orgCategory="dataRef.orgCategory" :title="getTreeTitle(dataRef, title)"></TreeIcon>
               </Popconfirm>
 
               <template #overlay>
@@ -109,18 +108,18 @@
 </template>
 
 <script lang="ts" setup>
-  import { inject, nextTick, ref, unref, defineEmits, h } from 'vue';
+  import { inject, ref, unref, defineEmits, h } from 'vue';
   import { useModal } from '/@/components/Modal';
   import { useMessage } from '/@/hooks/web/useMessage';
   import { useMethods } from '/@/hooks/system/useMethods';
-  import { Api, deleteBatchDepart, queryDepartAndPostTreeSync, updateChangeDepart } from '../depart.api';
-  import { searchByKeywords } from '/@/views/system/departUser/depart.user.api';
+  import { Api, deleteBatchDepart, queryAllParentId, queryDepartAndPostTreeSync, searchByDepartManage, updateChangeDepart } from '../depart.api';
+  import { initDictOptions } from '/@/utils/dict/JDictSelectUtil';
   import DepartFormModal from '/@/views/system/depart/components/DepartFormModal.vue';
   import { Modal, Popconfirm } from 'ant-design-vue';
   import TreeIcon from "@/components/Form/src/jeecg/components/TreeIcon/TreeIcon.vue";
 
   const prefixCls = inject('prefixCls');
-  const emit = defineEmits(['select', 'rootTreeData']);
+  const emit = defineEmits(['select', 'rootTreeData', 'dragSuccess']);
   const { createMessage } = useMessage();
   const { handleImportXls, handleExportXls } = useMethods();
   const props = defineProps({
@@ -139,8 +138,6 @@
   const expandedKeys = ref<any[]>([]);
   // 当前选中的项
   const selectedKeys = ref<any[]>([]);
-  // 树组件重新加载
-  const treeReloading = ref<boolean>(false);
   // 树父子是否关联
   const checkStrictly = ref<boolean>(true);
   // 当前选中的部门
@@ -149,8 +146,12 @@
   const visibleTreeKey = ref<any>(null);
   // 搜索关键字
   const searchKeyword = ref('');
+  // 是否正在展示搜索结果，搜索结果仅展示命中节点及其上级
+  const isSearchResult = ref<boolean>(false);
   // 提示弹窗是否显示
   const tipShow = ref<boolean>(false);
+  // 职务级别名称，页面加载时一次性获取，避免按岗位查询
+  const positionNameMap = ref<Record<string, string>>({});
 
   // 注册 modal
   const [registerModal, { openModal }] = useModal();
@@ -183,7 +184,37 @@
     }
   }
 
+  loadPositionNames();
   loadRootTreeData();
+
+  /**
+   * 一次性加载职务级别字典，树节点渲染只做内存查找
+   * @author scott
+   * @since 2026-08-06 【无】岗位节点展示职务级别
+   */
+  async function loadPositionNames() {
+    try {
+      const options = await initDictOptions('sys_position,name,id');
+      if (Array.isArray(options)) {
+        positionNameMap.value = Object.fromEntries(options.map((item) => [item.value, item.text]));
+      }
+    } catch (e) {
+      console.error('加载职务级别字典失败', e);
+    }
+  }
+
+  /**
+   * 岗位节点追加展示职务级别，其他节点保持原名称
+   * @author scott
+   * @since 2026-08-06 【无】岗位节点展示职务级别
+   */
+  function getTreeTitle(data, title: string) {
+    if (data.orgCategory !== '3' || !data.positionId) {
+      return title;
+    }
+    const positionName = positionNameMap.value[data.positionId];
+    return positionName ? `${title}（${positionName}）` : title;
+  }
 
   // 加载子级部门信息
   async function loadChildrenTreeData(treeNode) {
@@ -225,18 +256,9 @@
       }
       // 默认选中第一个
       setSelectedKey(item.id, item);
-      reloadTree();
     } else {
       emit('select', null);
     }
-  }
-
-  // 重新加载树组件，防止无法默认展开数据
-  async function reloadTree() {
-    await nextTick();
-    treeReloading.value = true;
-    await nextTick();
-    treeReloading.value = false;
   }
 
   /**
@@ -274,19 +296,93 @@
     if (value) {
       try {
         loading.value = true;
+        isSearchResult.value = true;
         treeData.value = [];
-        let result = await searchByKeywords({ keyWord: value, orgCategory: "1,2,3,4" });
+        // update-begin--author:wangshuai---date:20260813---for:【LHZP-1075】【系统管理】部门 搜索后 如果是公司或部门 不能展开下级
+        let result = await searchByDepartManage({ keyWord: value, orgCategory: "1,2,3,4" });
+        // update-end--author:wangshuai---date:20260813---for:【LHZP-1075】【系统管理】部门 搜索后 如果是公司或部门 不能展开下级
         if (Array.isArray(result)) {
-          treeData.value = result;
+          treeData.value = await buildSearchTreeWithParents(result);
         }
-        autoExpandParentNode();
+        expandSearchResult();
       } finally {
         loading.value = false;
       }
     } else {
-      loadRootTreeData();
+      isSearchResult.value = false;
+      expandedKeys.value = [];
+      await loadRootTreeData();
     }
     searchKeyword.value = value;
+  }
+
+  // 使用现有祖先查询接口补齐命中节点的上级，并在前端组装树
+  async function buildSearchTreeWithParents(searchResult: any[]) {
+    const departIds = searchResult.map((item) => item.id).filter(Boolean);
+    if (departIds.length === 0) {
+      return [];
+    }
+    const parentResult = await queryAllParentId({ departId: departIds.join(',') });
+    const nodeMap = new Map<string, any>();
+    Object.values(parentResult ?? {}).forEach((parentData: any) => {
+      Object.values(parentData?.parentMap ?? {}).forEach((depart: any) => {
+        nodeMap.set(depart.id, createSearchTreeNode(depart));
+      });
+    });
+    searchResult.forEach((depart) => nodeMap.set(depart.id, createSearchTreeNode(depart)));
+    const result: any[] = [];
+    nodeMap.forEach((node) => {
+      const parent = nodeMap.get(node.parentId);
+      if (parent) {
+        parent.children.push(node);
+        parent.isLeaf = false;
+      } else {
+        result.push(node);
+      }
+    });
+    sortSearchTree(result);
+    return result;
+  }
+
+  // 将部门实体转换为树节点
+  function createSearchTreeNode(depart: any) {
+    return {
+      ...depart,
+      key: depart.key ?? depart.id,
+      value: depart.value ?? depart.id,
+      title: depart.title ?? depart.departName,
+      isLeaf: depart.isLeaf ?? depart.izLeaf !== 0,
+      children: [],
+    };
+  }
+
+  // 搜索结果沿用部门排序
+  function sortSearchTree(nodes: any[]) {
+    nodes.sort((first, second) => (first.departOrder ?? 0) - (second.departOrder ?? 0));
+    nodes.forEach((node) => {
+      sortSearchTree(node.children);
+      node.isLeaf = node.children.length === 0;
+    });
+  }
+
+  // 展开搜索结果中的完整祖先路径，不触发下级懒加载
+  function expandSearchResult() {
+    const keys: string[] = [];
+    const stack = [...treeData.value];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (node?.children?.length > 0) {
+        keys.push(node.key);
+        stack.push(...node.children);
+      }
+    }
+    expandedKeys.value = keys;
+    const item = treeData.value[0];
+    if (item) {
+      setSelectedKey(item.id, item);
+    } else {
+      emit('select', null);
+    }
   }
 
   // 树复选框选择事件
@@ -423,13 +519,14 @@
       okText: '确认',
       cancelText: '取消',
       onOk: () => {
-        updateChangeDepart({ dragId: dragKey, dropId: dropKey, dropPosition: dropPosition, sort: info.dropPosition }).then(res=>{
+        updateChangeDepart({ dragId: dragKey, dropId: dropKey, dropPosition: dropPosition, sort: info.dropPosition }).then(async res=>{
           if(res.success){
             createMessage.success('部门顺序调整成功');
             //重新加载树
             treeData.value = [];
             selectedKeys.value = [];
-            loadRootTreeData();
+            await loadRootTreeData();
+            emit('dragSuccess');
           } else {
             createMessage.error(res.message);
           }
@@ -477,5 +574,14 @@
     text-decoration: underline;
     margin: 5px;
     font-size: 15px;
+  }
+
+  :deep(.ant-tree-treenode) {
+    width: 100%;
+  }
+
+  :deep(.ant-tree-node-content-wrapper) {
+    flex: 1;
+    min-width: 0;
   }
 </style>

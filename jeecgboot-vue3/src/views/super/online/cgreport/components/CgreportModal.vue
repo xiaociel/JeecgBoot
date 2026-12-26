@@ -9,6 +9,14 @@
     :confirmLoading="confirmLoading"
     @ok="handleSubmit"
   >
+    <!-- update-begin--author:liaozhiyang---date:20260824---for：【LHZP-984】online报表新增定位功能 -->
+    <template #insertFooter>
+      <div class="positioning-area">
+        <a-input v-model:value="positioning" placeholder="搜索字段或备注" allowClear @pressEnter="handlePositioning" />
+        <a-button type="primary" ghost @click="handlePositioning">定位</a-button>
+      </div>
+    </template>
+    <!-- update-end--author:liaozhiyang---date:20260824---for：【LHZP-984】online报表新增定位功能 -->
     <BasicForm @register="registerForm" ref="formRef">
       <template #analyseButton>
         <div style="flex: 1; text-align: left">
@@ -83,7 +91,7 @@
   import { formSchema, onlCgreportParamColumns, onlCgreportItemColumns } from '../cgreport.data';
   import { saveOrUpdate, onlCgreportParamList, onlCgreportItemList, analyzeSql } from '../cgreport.api';
   import { useMessage } from '/@/hooks/web/useMessage';
-  const { createMessage } = useMessage();
+  const { createMessage, createInfoModal } = useMessage();
   // Emits声明
   const emit = defineEmits(['register', 'success']);
   const isUpdate = ref(true);
@@ -91,9 +99,14 @@
   const confirmLoading = ref(true);
   const refKeys = ref(['onlCgreportItem', 'onlCgreportParam']);
   const activeKey = ref('onlCgreportItem');
+  const positioning = ref('');
   const onlCgreportParam = ref();
   const onlCgreportItem = ref();
   const tableRefs = { onlCgreportItem, onlCgreportParam };
+  // 行编辑表格未就绪时，每次重试的等待间隔（毫秒）
+  const TABLE_READY_RETRY_INTERVAL = 50;
+  // 行编辑表格初始化的最大重试次数，避免无限等待
+  const TABLE_READY_MAX_RETRY_COUNT = 50;
   const onlCgreportParamTable = reactive({
     loading: false,
     dataSource: <any[]>[],
@@ -133,11 +146,18 @@
 
     // 当传递了 aigc 时，说明是通过 ai 生成的报表
     if (data?.aigc) {
-      await setFieldsValue({
-        ...data.aigc,
-      });
-      // 等待 0.5s 后，自动执行SQL解析
-      setTimeout(() => handleSQLAnalyze())
+      const hideWaitLoading = createMessage.loading('正在生成报表字段，请稍后...', 0);
+      try {
+        await setFieldsValue({
+          ...data.aigc,
+        });
+        // 等待懒加载的行编辑表格初始化完成后，自动执行SQL解析
+        if (await waitForTableReady()) {
+          handleSQLAnalyze();
+        }
+      } finally {
+        hideWaitLoading();
+      }
     }
   });
   //方法配置
@@ -155,8 +175,58 @@
   async function reset() {
     await resetFields();
     activeKey.value = 'onlCgreportItem';
+    positioning.value = '';
     onlCgreportParamTable.dataSource = [];
     onlCgreportItemTable.dataSource = [];
+  }
+
+  // update-begin--author:liaozhiyang---date:20260824---for：【LHZP-984】online报表新增定位功能
+  /** 根据字段名或字段文本定位报表字段 */
+  async function handlePositioning() {
+    const value = positioning.value.trim();
+    if (!value) {
+      createMessage.warning('请输入字段或备注');
+      return;
+    }
+    const xTable = onlCgreportItem.value?.getXTable?.();
+    const fullData = xTable?.getTableData?.().fullData || [];
+    const matches = (item, exact = false) => {
+      const fieldName = String(item.fieldName || '');
+      const fieldTxt = String(item.fieldTxt || '');
+      return exact ? fieldName === value || fieldTxt === value : fieldName.includes(value) || fieldTxt.includes(value);
+    };
+    const row = fullData.find((item) => matches(item, true)) || fullData.find((item) => matches(item));
+    if (!row) {
+      createMessage.warning('未找到匹配字段');
+      return;
+    }
+    await xTable.scrollToRow(row);
+    const tableBody = xTable.getRefMaps?.().refTableBody?.value;
+    const rowElement = tableBody?.$el?.querySelector(`[rowid="${xTable.getRowid(row)}"]`);
+    if (rowElement) {
+      rowElement.classList.add('customHighlight');
+      setTimeout(() => rowElement.classList.remove('customHighlight'), 1000);
+    }
+  }
+  // update-end--author:liaozhiyang---date:20260824---for：【LHZP-984】online报表新增定位功能
+
+  /** 等待懒加载的行编辑表格实例初始化完成 */
+  async function waitForTableReady() {
+    for (let retryCount = 0; retryCount < TABLE_READY_MAX_RETRY_COUNT; retryCount++) {
+      await nextTick();
+      if (onlCgreportItem.value?.getTableData && onlCgreportParam.value?.getTableData) {
+        return true;
+      }
+      console.log('【AI生成报表】等待行编辑表格实例初始化完成，重试中...', retryCount + 1);
+      await new Promise((resolve) => setTimeout(resolve, TABLE_READY_RETRY_INTERVAL));
+    }
+    console.warn('【AI生成报表】等待行编辑表格实例初始化完成超时，请手动执行SQL解析');
+    createInfoModal({
+      title: '报表字段暂未显示',
+      content: '系统未能自动加载报表字段，请点击上方“SQL解析”按钮重试。',
+      okText: '知道了',
+    });
+    return false;
   }
   function classifyIntoFormData(allValues) {
     let main = Object.assign({}, allValues.formValue);
@@ -324,9 +394,19 @@
   
   // 优化表格容器，确保内容不会溢出
   :deep(.vxe-table) {
+    .vxe-body--row.customHighlight {
+      background-color: var(--vxe-ui-table-row-hover-background-color);
+    }
     .vxe-table--body-wrapper {
       overflow: auto;
     }
+  }
+
+  .positioning-area {
+    width: 280px;
+    display: flex;
+    gap: 8px;
+    float: left;
   }
   // ==================== 滚动条优化 - 结束 ====================
 </style>

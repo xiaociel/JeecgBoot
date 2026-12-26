@@ -368,12 +368,27 @@ public class CommonUtils {
         //1.【兼容】兼容微服务下的 base path-------
         String xGatewayBasePath = request.getHeader(ServiceNameConstants.X_GATEWAY_BASE_PATH);
         if(oConvertUtils.isNotEmpty(xGatewayBasePath)){
-            log.info("x_gateway_base_path = "+ xGatewayBasePath);
-            return  xGatewayBasePath;
+            //update-begin---author:wangshuai ---date:20260616  for：【issues/9695】校验X_GATEWAY_BASE_PATH防止SSRF header注入-----------
+            String validated = validateGatewayBasePath(xGatewayBasePath);
+            if(validated != null){
+                log.info("x_gateway_base_path = {}", validated);
+                return validated;
+            }
+            log.warn("X_GATEWAY_BASE_PATH header 校验失败，已忽略: {}", xGatewayBasePath);
+            //update-end---author:wangshuai ---date:20260616  for：【issues/9695】校验X_GATEWAY_BASE_PATH防止SSRF header注入-----------
         }
         //2.【兼容】SSL认证之后，request.getScheme()获取不到https的问题
         // https://blog.csdn.net/weixin_34376986/article/details/89767950
         String scheme = request.getHeader(CommonConstant.X_FORWARDED_SCHEME);
+        //update-begin---author:scott ---date:20261013  for：【jimureport/issues/4786】HTTPS反代下只传X-Forwarded-Proto时页面资源仍为http://，Mixed Content白屏-----------
+        if(oConvertUtils.isEmpty(scheme)){
+            // 多级代理时形如 "https, http"，取第一个（最靠近浏览器的那一跳）
+            String proto = request.getHeader(CommonConstant.X_FORWARDED_PROTO);
+            if(oConvertUtils.isNotEmpty(proto)){
+                scheme = proto.split(",")[0].trim();
+            }
+        }
+        //update-end---author:scott ---date:20261013  for：【jimureport/issues/4786】HTTPS反代下只传X-Forwarded-Proto时页面资源仍为http://，Mixed Content白屏-----------
         if(oConvertUtils.isEmpty(scheme)){
             scheme = request.getScheme();
         }
@@ -397,6 +412,82 @@ public class CommonUtils {
         log.debug("-----获取当前服务 BaseUrl----- : " + baseDomainPath);
         return baseDomainPath;
     }
+
+    //update-begin---author:wangshuai ---date:20260616  for：【issues/9695】校验X_GATEWAY_BASE_PATH防止SSRF header注入-----------
+    /**
+     * 校验 X_GATEWAY_BASE_PATH 请求头：仅允许 http/https 协议，不允许 userInfo，
+     * 从解析后的 URI 组件重新拼接，防止注入特殊字符绕过。
+     * @return 校验通过返回安全的 baseUrl，否则返回 null
+     */
+    public static String validateGatewayBasePathForDomain(String headerValue) {
+        return validateGatewayBasePath(headerValue);
+    }
+
+    private static String validateGatewayBasePath(String headerValue) {
+        if (oConvertUtils.isEmpty(headerValue)) {
+            return null;
+        }
+        try {
+            java.net.URI uri = new java.net.URI(headerValue.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+                return null;
+            }
+            if (uri.getUserInfo() != null) {
+                return null;
+            }
+            String host = uri.getHost();
+            if (oConvertUtils.isEmpty(host)) {
+                return null;
+            }
+            //update-begin---author:jeecg---for：【GHSA-3c5r-mgw9-jq74】网关基址头只接受纯路径，拒绝查询串/片段/路径穿越，防止篡改转发目标---
+            if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
+                return null;
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append(scheme.toLowerCase()).append("://").append(host);
+            if (uri.getPort() != -1) {
+                sb.append(":").append(uri.getPort());
+            }
+            String path = uri.getPath();
+            if (path != null && !path.isEmpty()) {
+                // 仅允许常规路径字符，拒绝解码后出现的 ? # 及路径穿越 ..
+                if (!path.matches("[A-Za-z0-9/_.\\-]*") || path.contains("..")) {
+                    return null;
+                }
+                sb.append(path);
+            }
+            return sb.toString();
+            //update-end---author:jeecg---for：【GHSA-3c5r-mgw9-jq74】网关基址头只接受纯路径---
+        } catch (Exception e) {
+            return null;
+        }
+    }
+    
+    /**
+     * 校验 URL 的 host 是否为内网地址（回环 / 局域网 / 链路本地），
+     * 用于 OpenAPI 转发等服务端发起请求的场景，防止 SSRF 到公网。
+     * 校验失败抛出 JeecgBootException。
+     */
+    public static void checkInternalUrl(String url) {
+        try {
+            java.net.URI uri = new java.net.URI(url);
+            String host = uri.getHost();
+            if (oConvertUtils.isEmpty(host)) {
+                throw new JeecgBootException("URL host 为空: " + url);
+            }
+            java.net.InetAddress addr = java.net.InetAddress.getByName(host);
+            if (addr.isLoopbackAddress() || addr.isSiteLocalAddress() || addr.isLinkLocalAddress()) {
+                return;
+            }
+            throw new JeecgBootException("OpenAPI baseUrl 仅允许内网地址，当前解析到外部地址: " + host + " -> " + addr.getHostAddress());
+        } catch (JeecgBootException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new JeecgBootException("OpenAPI baseUrl 校验失败: " + e.getMessage());
+        }
+    }
+    //update-end---author:wangshuai ---date:20260616  for：【issues/9695】校验X_GATEWAY_BASE_PATH防止SSRF header注入-----------
 
     /**
      * 递归合并 fastJSON 对象
@@ -524,4 +615,116 @@ public class CommonUtils {
         }
     }
 
+
+    /**
+     * 从完整 URL 中提取本系统存储服务（OSS staticDomain/endpoint、MinIO）里的相对路径，非已配置存储的地址返回 null。
+     * 按主机名 + 端口精确比对（不区分大小写），带用户信息（user@host）或路径含 .. 的地址一律不认，
+     * 防止 http://存储地址@内网IP/、在查询串里拼存储地址等前缀匹配绕过；可用于"只允许引用本系统存储文件"的场景（如匿名附件）
+     *
+     * @param url 完整地址
+     * @return 存储内相对路径（不带开头 /，MinIO 已去掉 bucket），非本系统存储返回 null
+     * @author scott
+     * @since 2026-10-27 【GHSA-hw5p-65q6-qcxr】由 AiragChatServiceImpl 下沉，供其他模块复用
+     */
+    public static String extractStorageRelativePath(String url) {
+        if (oConvertUtils.isEmpty(url)) {
+            return null;
+        }
+        java.net.URI target = parseUri(url);
+        // 带用户信息（user@host）的地址一律不认，防止 http://存储地址@内网IP/ 这类写法
+        if (target == null || target.getHost() == null || target.getRawUserInfo() != null) {
+            return null;
+        }
+        String targetPath = oConvertUtils.getString(target.getPath(), "");
+        if (targetPath.contains("..")) {
+            return null;
+        }
+        // 匹配 OSS staticDomain（如 https://jeecgdev.oss-cn-beijing.aliyuncs.com）
+        java.net.URI ossDomain = parseUri(OssBootUtil.getStaticDomain());
+        if (isSameServer(ossDomain, target)) {
+            return stripBasePath(ossDomain, targetPath);
+        }
+        // 匹配 OSS endpoint（如 oss-cn-beijing.aliyuncs.com，访问地址为 bucket.endpoint）
+        String ossEndpoint = OssBootUtil.getEndPoint();
+        if (oConvertUtils.isNotEmpty(ossEndpoint)) {
+            String endpointHost = ossEndpoint.replaceFirst("(?i)^https?://", "").replaceAll("/.*$", "").toLowerCase();
+            String host = target.getHost().toLowerCase();
+            if (host.equals(endpointHost) || host.endsWith("." + endpointHost)) {
+                return targetPath.startsWith("/") ? targetPath.substring(1) : targetPath;
+            }
+        }
+        // 匹配 MinIO URL（如 http://192.168.1.100:9000/）
+        java.net.URI minioUrl = parseUri(MinioUtil.getMinioUrl());
+        if (isSameServer(minioUrl, target)) {
+            String path = stripBasePath(minioUrl, targetPath);
+            if (path == null) {
+                return null;
+            }
+            // 跳过 bucket 名称
+            int slashIdx = path.indexOf('/');
+            return slashIdx >= 0 ? path.substring(slashIdx + 1) : null;
+        }
+        return null;
+    }
+
+    /**
+     * 解析地址，格式错误返回 null
+     *
+     * @author scott
+     * @since 2026-10-27 【GHSA-hw5p-65q6-qcxr】存储地址按主机名比对
+     */
+    private static java.net.URI parseUri(String url) {
+        if (oConvertUtils.isEmpty(url)) {
+            return null;
+        }
+        try {
+            return new java.net.URI(url.trim());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 两个地址是否指向同一服务：主机名相同（不区分大小写）且端口相同（未写端口按协议默认端口）
+     *
+     * @author scott
+     * @since 2026-10-27 【GHSA-hw5p-65q6-qcxr】存储地址按主机名比对
+     */
+    private static boolean isSameServer(java.net.URI base, java.net.URI target) {
+        if (base == null || base.getHost() == null) {
+            return false;
+        }
+        return base.getHost().equalsIgnoreCase(target.getHost()) && effectivePort(base) == effectivePort(target);
+    }
+
+    /**
+     * 地址的实际端口，未写端口时按协议取默认值
+     *
+     * @author scott
+     * @since 2026-10-27 【GHSA-hw5p-65q6-qcxr】存储地址按主机名比对
+     */
+    private static int effectivePort(java.net.URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+    }
+
+    /**
+     * 去掉存储地址自身的路径前缀，返回不带开头 / 的相对路径；不在该前缀下返回 null
+     *
+     * @author scott
+     * @since 2026-10-27 【GHSA-hw5p-65q6-qcxr】存储地址按主机名比对
+     */
+    private static String stripBasePath(java.net.URI base, String targetPath) {
+        String basePath = oConvertUtils.getString(base.getPath(), "");
+        if (basePath.endsWith("/")) {
+            basePath = basePath.substring(0, basePath.length() - 1);
+        }
+        if (!basePath.isEmpty() && !(targetPath.equals(basePath) || targetPath.startsWith(basePath + "/"))) {
+            return null;
+        }
+        String path = targetPath.substring(basePath.length());
+        return path.startsWith("/") ? path.substring(1) : path;
+    }
 }
