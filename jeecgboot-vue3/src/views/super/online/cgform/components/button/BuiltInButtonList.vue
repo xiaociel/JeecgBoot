@@ -35,7 +35,8 @@ import {columns, formSchemas} from './button.data';
 const props = defineProps({
   record: {
     type: Object,
-    required: true,
+    required: false,
+    default: () => ({}),
   },
 })
 const emit = defineEmits(['register']);
@@ -97,6 +98,11 @@ const schemas = [
     return {
       ...schema,
       ifShow: () => true,
+      componentProps: ({formModel}) => ({
+        clearSelect: true,
+        iconPrefixSave: false,
+        iconPrefix: formModel.buttonCode === 'aigc_mock_data' ? 'mdi' : 'ant-design',
+      }),
       // 以下按钮不允许设置图标
       dynamicDisabled: ({values}) => ['bpm', 'edit', 'detail', 'delete'].includes(values.buttonCode),
     }

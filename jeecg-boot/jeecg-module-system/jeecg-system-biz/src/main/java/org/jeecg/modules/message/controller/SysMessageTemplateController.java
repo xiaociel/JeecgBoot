@@ -6,6 +6,7 @@ import java.util.Map;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
+import org.apache.shiro.authz.annotation.RequiresPermissions;
 import org.jeecg.common.api.dto.message.MessageDTO;
 import org.jeecg.common.api.vo.Result;
 import org.jeecg.common.system.api.ISysBaseAPI;
@@ -16,6 +17,7 @@ import org.jeecg.modules.message.entity.MsgParams;
 import org.jeecg.modules.message.entity.SysMessageTemplate;
 import org.jeecg.modules.message.service.ISysMessageTemplateService;
 import org.jeecg.modules.message.util.PushMsgUtil;
+import org.jeecgframework.poi.excel.entity.ImportParams;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -25,6 +27,8 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.multipart.MultipartHttpServletRequest;
 import org.springframework.web.servlet.ModelAndView;
 
 import com.alibaba.fastjson.JSON;
@@ -76,6 +80,7 @@ public class SysMessageTemplateController extends JeecgController<SysMessageTemp
 	 * @param sysMessageTemplate
 	 * @return
 	 */
+	@RequiresPermissions("system:messageTemplate:add")
 	@PostMapping(value = "/add")
 	public Result<?> add(@RequestBody SysMessageTemplate sysMessageTemplate) {
 		sysMessageTemplateService.save(sysMessageTemplate);
@@ -88,6 +93,7 @@ public class SysMessageTemplateController extends JeecgController<SysMessageTemp
 	 * @param sysMessageTemplate
 	 * @return
 	 */
+	@RequiresPermissions("system:messageTemplate:edit")
 	@PutMapping(value = "/edit")
 	public Result<?> edit(@RequestBody SysMessageTemplate sysMessageTemplate) {
 		sysMessageTemplateService.updateById(sysMessageTemplate);
@@ -100,6 +106,7 @@ public class SysMessageTemplateController extends JeecgController<SysMessageTemp
 	 * @param id
 	 * @return
 	 */
+	@RequiresPermissions("system:messageTemplate:delete")
 	@DeleteMapping(value = "/delete")
 	public Result<?> delete(@RequestParam(name = "id", required = true) String id) {
 		sysMessageTemplateService.removeById(id);
@@ -112,6 +119,7 @@ public class SysMessageTemplateController extends JeecgController<SysMessageTemp
 	 * @param ids
 	 * @return
 	 */
+	@RequiresPermissions("system:messageTemplate:deleteBatch")
 	@DeleteMapping(value = "/deleteBatch")
 	public Result<?> deleteBatch(@RequestParam(name = "ids", required = true) String ids) {
 		this.sysMessageTemplateService.removeByIds(Arrays.asList(ids.split(",")));
@@ -135,6 +143,7 @@ public class SysMessageTemplateController extends JeecgController<SysMessageTemp
 	 *
 	 * @param request
 	 */
+	@RequiresPermissions("system:messageTemplate:exportXls")
 	@GetMapping(value = "/exportXls")
 	public ModelAndView exportXls(HttpServletRequest request,SysMessageTemplate sysMessageTemplate) {
 		return super.exportXls(request, sysMessageTemplate, SysMessageTemplate.class,"推送消息模板");
@@ -147,14 +156,30 @@ public class SysMessageTemplateController extends JeecgController<SysMessageTemp
 	 * @param response
 	 * @return
 	 */
+	@RequiresPermissions("system:messageTemplate:importExcel")
 	@PostMapping(value = "/importExcel")
 	public Result<?> importExcel(HttpServletRequest request, HttpServletResponse response) {
-		return super.importExcel(request, response, SysMessageTemplate.class);
+		MultipartHttpServletRequest multipartRequest = (MultipartHttpServletRequest) request;
+		Map<String, MultipartFile> fileMap = multipartRequest.getFileMap();
+		for (Map.Entry<String, MultipartFile> entry : fileMap.entrySet()) {
+			ImportParams params = new ImportParams();
+			params.setTitleRows(2);
+			params.setHeadRows(1);
+			params.setNeedSave(true);
+			try {
+				return sysMessageTemplateService.importExcelCheckTemplateCode(entry.getValue(), params);
+			} catch (Exception e) {
+				log.error(e.getMessage(), e);
+				return Result.error("文件导入失败：" + e.getMessage());
+			}
+		}
+		return Result.error("文件导入失败：未找到上传文件");
 	}
 
 	/**
 	 * 发送消息
 	 */
+	@RequiresPermissions("system:messageTemplate:sendMsg")
 	@PostMapping(value = "/sendMsg")
 	public Result<SysMessageTemplate> sendMessage(@RequestBody MsgParams msgParams) {
 		Result<SysMessageTemplate> result = new Result<SysMessageTemplate>();

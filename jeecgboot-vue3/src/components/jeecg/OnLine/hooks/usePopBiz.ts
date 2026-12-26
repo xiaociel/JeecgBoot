@@ -114,6 +114,8 @@ export function usePopBiz(ob, tableRef?) {
    * @param selectRow
    */
   function onSelectChange(selectedRowKeys: (string | number)[]) {
+    // 修复单选编辑选中的值在第二页，在第一页保存时保存不上
+    const prevRows = [...selectRows.value];
     // 代码逻辑说明: 【QQYUN-7514】popup单选显示radio
     if (!props.multi) {
       selectRows.value = [];
@@ -140,7 +142,9 @@ export function usePopBiz(ob, tableRef?) {
         selectedRowKeys.forEach((key) => {
           if (!beforeRowKeys.find((item) => item === key)) {
             // 那就是新增选中的行
-            const row = getRowByKey(key);
+            // update-begin--author:liaozhiyang---date:20261029---for：【LHZP-3】popup编辑时弹窗勾选回显
+            const row = getRowByKey(key) || prevRows.find((item) => combineRowKey(item) === key);
+            // update-end--author:liaozhiyang---date:20261029---for：【LHZP-3】popup编辑时弹窗勾选回显
             row && append.push(row);
           }
         });
@@ -255,9 +259,17 @@ export function usePopBiz(ob, tableRef?) {
     if (query) {
       url = url + query
     }
+    // update-begin--author:liaozhiyang---date:20260804---for：【LHZP-1296】地址栏有参数时首次请求即带上，避免再触发两次请求
+    // 首次请求前先合并地址栏参数，保证与后续查询条件一致
+    if (props.routeQuery && Object.keys(props.routeQuery).length > 0) {
+      queryParam.value = Object.assign({}, queryParam.value, props.routeQuery);
+    }
+    let params = getQueryParams();
+    params['onlRepUrlParamStr'] = getUrlParamString();
+    // update-end--author:liaozhiyang---date:20260804---for：【LHZP-1296】地址栏有参数时首次请求即带上，避免再触发两次请求
     //缓存key
-    let groupIdKey = props.groupId ? `${props.groupId}${url}` : '';
-    httpGroupRequest(() => defHttp.get({ url }, { isTransformResponse: false, successMessageMode: 'none' }), groupIdKey).then((res) => {
+    let groupIdKey = props.groupId ? `${props.groupId}${url}${JSON.stringify(params)}` : '';
+    httpGroupRequest(() => defHttp.get({ url, params }, { isTransformResponse: false, successMessageMode: 'none' }), groupIdKey).then((res) => {
       if (res.success) {
         initDictOptionData(res.result.dictOptions);
         cgRpConfigId.value = props.id;
@@ -621,15 +633,14 @@ export function usePopBiz(ob, tableRef?) {
         dynamicParamHandler(res.result);
         queryInfo.value = res.result;
         console.log('queryInfo==>', queryInfo.value);
-        //查询条件加载后再请求数据
+        // update-begin--author:liaozhiyang---date:20260804---for：【JPopupOnlReport】已有列表数据时不再二次 loadData，避免地址栏带参重复请求
+        // 查询条件加载后再请求数据；若 loadColumnsAndData 已带回数据，直接回填，不再重复请求
         if (data) {
           setDataSource(data);
-          //传递路由参数和动态参数，不生效，
-          loadData(1);
         } else {
-          //没有传递data时查询数据
           loadData(1);
         }
+        // update-end--author:liaozhiyang---date:20260804---for：【JPopupOnlReport】已有列表数据时不再二次 loadData，避免地址栏带参重复请求
       } else {
         createMessage.warning(res.message);
       }
@@ -695,7 +706,7 @@ export function usePopBiz(ob, tableRef?) {
       }
       dataSource.value = data.records;
       // 代码逻辑说明: issues/426 修复356时候引入的回归错误 JPopupOnlReportModal.vue 中未修改
-      tableRef?.value && tableRef?.value?.setPagination({
+      tableRef?.value && tableRef?.value?.setPagination?.({
         total: Number(data.total)
       })
     } else {

@@ -49,14 +49,14 @@
         >
           <span>{{cgBIBtnMap['add'].buttonName}}</span>
         </a-button>
-<!--    <a-button-->
-<!--        v-if="buttonSwitch.import && cgBIBtnMap['import'].enabled"-->
-<!--        type="primary"-->
-<!--        :preIcon="cgBIBtnMap['import'].buttonIcon"-->
-<!--        @click="onImportExcel"-->
-<!--    >-->
-<!--        <span>{{cgBIBtnMap['import'].buttonName}}</span>-->
-<!--      </a-button>-->
+        <a-button
+            v-if="buttonSwitch.import && cgBIBtnMap['import'].enabled"
+            type="primary"
+            :preIcon="cgBIBtnMap['import'].buttonIcon"
+            @click="onImportExcel"
+        >
+          <span>{{cgBIBtnMap['import'].buttonName}}</span>
+        </a-button>
         <a-button
             v-if="buttonSwitch.export && cgBIBtnMap['export'].enabled"
             type="primary"
@@ -65,6 +65,20 @@
         >
           <span>{{cgBIBtnMap['export'].buttonName}}</span>
         </a-button>
+        <!-- update-begin--author:liusq---date:20261102---for：【QQYUN-11801】树表列表补充生成测试数据按钮 -->
+        <a-tooltip
+          v-if="!isConfigCurRoute && (tableType == 1 || tableType == 2) && buttonSwitch.aigc_mock_data && cgBIBtnMap['aigc_mock_data']?.enabled && dataSource.length == 0 && !hasQueryCondition && !loading"
+          :open="false"
+          placement="bottom"
+        >
+          <template #title>
+            <span>当有数据、有查询条件或生成测试数据后该按钮会隐藏</span>
+          </template>
+          <a-button preIcon="mdi:robot-love-outline" :loading="testDataLoading" @click="handleAddTestData(currentTableName, reload)">
+            {{ cgBIBtnMap['aigc_mock_data'].buttonName }}
+          </a-button>
+        </a-tooltip>
+        <!-- update-end--author:liusq---date:20261102---for：【QQYUN-11801】树表列表补充生成测试数据按钮 -->
 
         <!-- 自定义按钮 -->
         <template v-if="cgTopButtonList && cgTopButtonList.length > 0" v-for="(item, index) in cgTopButtonList">
@@ -122,9 +136,9 @@
       <template #htmlSlot="{ text, column, record }">
         <!-- update-begin--author:liaozhiyang---date:20240517---for：【TV360X-129】增加富文本控件配置href跳转 -->
         <template v-if="column.fieldHref">
-          <a v-html="text" @click="handleClickFieldHref(column.fieldHref, record)"></a>
+          <a v-html="sanitizeRichText(text)" @click="handleClickFieldHref(column.fieldHref, record)"></a>
         </template>
-        <div v-else v-html="text"></div>
+        <div v-else v-html="sanitizeRichText(text)"></div>
         <!-- update-end--author:liaozhiyang---date:20240517---for：【TV360X-129】增加富文本控件配置href跳转 -->
       </template>
 
@@ -166,6 +180,12 @@
     <!-- 详情弹框 -->
     <online-detail-modal :id="ID" @register="registerDetailModal"/>
 
+    <!-- 弹窗给href到另外一张表单用-详情表单 -->
+    <online-detail-modal :id="hrefMainTableId" @register="registerOnlineHrefModal" :defaultFullscreen="false"/>
+
+    <!-- 弹窗到另外一张表单用-可编辑表单-关联记录的字段可在列表上打开modal编辑数据 -->
+    <online-pop-modal ref="onlinePopModalRef" :id="popTableId" @register="registerPopModal" @success="reload" request topTip></online-pop-modal>
+
     <!-- 流程图查看modal -->
     <BpmGraphicModal @register="registerBpmModal"></BpmGraphicModal>
     <!-- 页面loading[主要为了js增强使用] -->
@@ -189,8 +209,11 @@
   import { getRefPromise } from '../../hooks/auto/useAutoForm';
   import OnlineQueryForm from '../comp/OnlineQueryForm.vue';
   import OnlineSuperQuery from '../comp/superquery/SuperQuery.vue';
+  import OnlinePopModal from '../comp/OnlinePopModal.vue';
+  import { useOnlineListPopEvent } from '../../hooks/auto/useOnlinePopEvent';
   import { Tree } from "../../util/constant";
   import { Loading } from '/@/components/Loading';
+  import { sanitizeRichText } from '/@/utils/htmlSanitizer';
 
   export default {
     name: 'DefaultOnlineList',
@@ -203,11 +226,16 @@
       OnlineSuperQuery,
       OnlineCustomModal,
       OnlineDetailModal,
+      OnlinePopModal,
       Loading,
     },
     setup() {
       const { createMessage: $message } = useMessage();
       const onlineTreeTableRef = ref();
+      // update-begin--author:liusq---date:20261102---for：【QQYUN-11801】树表列表补充生成测试数据按钮
+      const currentTableName = ref('');
+      const tableType = ref('');
+      // update-end--author:liusq---date:20261102---for：【QQYUN-11801】树表列表补充生成测试数据按钮
 
       // 树形列表增加了最后3个配置项【树】
       const {
@@ -217,6 +245,7 @@
         loading,
         reload,
         dataSource,
+        hasQueryCondition,
         pagination,
         handleSpecialConfig,
         getColumnList,
@@ -232,6 +261,7 @@
         tableReloading,
         onlineExtConfigJson,
         handleFormConfig,
+        isConfigCurRoute,
         pageLoading,
       } = useOnlineTableContext();
 
@@ -260,6 +290,8 @@
         handleAdd,
         handleEdit,
         handleBatchDelete,
+        handleAddTestData,
+        testDataLoading,
         registerImportModal,
         onImportExcel,
         onExportExcel,
@@ -290,6 +322,12 @@
         handleColumnResult,
         hrefComponent,
         viewOnlineCellImage,
+        hrefMainTableId,
+        registerOnlineHrefModal,
+        registerPopModal,
+        openPopModal,
+        onlinePopModalRef,
+        popTableId,
         handleClickFieldHref,
       } = useTableColumns(onlineTableContext, onlineExtConfigJson);
 
@@ -304,8 +342,10 @@
       async function initAutoList() {
         loading.value = true;
         // 1.列配置信息
-        let columnResult = await getColumnList(Tree);
+        let columnResult: any = await getColumnList(Tree);
         handleTableConfig(columnResult);
+        currentTableName.value = columnResult.currentTableName;
+        tableType.value = columnResult.tableType;
         // 2.加载数据
         await loadData();
         loading.value = false;
@@ -353,6 +393,25 @@
         await getRefPromise(superQueryButtonRef)
         superQueryButtonRef.value.init(json);
       }
+
+      /**
+       * list页面打开 其他表单弹窗
+       * @param params
+       */
+      function openOnlinePopModal(params) {
+        console.log('openOnlinePopModal', params);
+        popTableId.value = params.id;
+        let data = {
+          title: params.describe,
+        };
+        if (params.record && params.record.id) {
+          data['record'] = params.record;
+          data['isUpdate'] = true;
+        }
+        openPopModal(true, data);
+      }
+      //绑定弹窗事件
+      useOnlineListPopEvent(openOnlinePopModal);
 
       /*-------------------------------以下方法是树列表专有的，或复写或新增-【树】----------------------------*/
 
@@ -460,11 +519,14 @@
        */
       function getTreeDropDownActions(record) {
         let arr = getDropDownActions(record, {'themeTemplate': Tree});
-        arr.unshift(addChildButton(record));
+        if (buttonSwitch.addSub) {
+          arr.unshift(addChildButton(record));
+        }
         return arr;
       }
 
       const that = {
+        sanitizeRichText,
         ID,
         // 查询区域
         onlineQueryFormOuter,
@@ -482,6 +544,7 @@
         columns,
         actionColumn,
         dataSource,
+        hasQueryCondition,
         pagination,
         rowSelection,
         selectedKeys,
@@ -505,6 +568,11 @@
         cgButtonActionHandler,
         cgButtonLinkHandler,
         handleBatchDelete,
+        handleAddTestData,
+        testDataLoading,
+        currentTableName,
+        tableType,
+        isConfigCurRoute,
 
         // table-slot
         downloadRowFile,
@@ -522,6 +590,11 @@
         registerImportModal,
         importUrl,
         handleFormConfig,
+        onlinePopModalRef,
+        hrefMainTableId,
+        registerOnlineHrefModal,
+        registerPopModal,
+        popTableId,
 
         //其他
         tableReloading,

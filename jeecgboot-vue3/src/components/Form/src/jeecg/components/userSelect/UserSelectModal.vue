@@ -42,6 +42,7 @@
           <!-- 部门用户 -->
           <a-tab-pane key="2" tab="按部门" forceRender>
             <depart-user-list
+              :multi="multi"
               :searchText="searchText"
               :selectedIdList="selectedIdList"
               :excludeUserIdList="excludeUserIdList"
@@ -53,7 +54,7 @@
 
           <!-- 角色用户 -->
           <a-tab-pane key="3" tab="按角色" forceRender>
-            <role-user-list :excludeUserIdList="excludeUserIdList" :searchText="searchText" :selectedIdList="selectedIdList" @selected="onSelectUser" @unSelect="unSelectUser" />
+            <role-user-list :multi="multi" :excludeUserIdList="excludeUserIdList" :searchText="searchText" :selectedIdList="selectedIdList" @selected="onSelectUser" @unSelect="unSelectUser" />
           </a-tab-pane>
         </a-tabs>
       </div>
@@ -162,6 +163,7 @@
         if (props.izExcludeMy) {
           excludeUserIdList.value.push(userStore.getUserInfo.id);
         }
+        resetFilterState();
         //加载用户列表
         loadUserList();
       });
@@ -180,6 +182,7 @@
         selectedDepart.value = '';
       }
       function onDepartChange() {
+        pageNo.value = 1;
         loadUserList();
       }
       /*--------------部门下拉框，用于筛选用户---------------*/
@@ -187,6 +190,17 @@
       /*--------------第一页 搜索框---------------*/
       const searchInputStatus = ref(false);
       const searchText = ref('');
+
+      /**
+       * 清空数据
+       */
+      function resetFilterState() {
+        selectedDepart.value = '';
+        searchText.value = '';
+        searchInputStatus.value = false;
+        pageNo.value = 1;
+      }
+      
       function showSearchInput(e) {
         e && prevent(e);
         searchInputStatus.value = true;
